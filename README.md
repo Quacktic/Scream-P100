@@ -29,6 +29,10 @@ Inkling 2 Mini (`ink2`, exact): **~79 tok/s writing · 100-127 tok/s edits · ~8
 > with f16 sums). A test build on branch [`hy4-test`](https://github.com/Megla123/Scream-P100/tree/hy4-test):
 > [what it is and how to run it](#-test-build-tencent-hy4-flash).
 
+> 🔬 **This fork's line: `ink2_1c` on ONE P100, the IQ3 packs** (branch [`up1c-iq`](https://github.com/Quacktic/Scream-P100/tree/up1c-iq)):
+> Inkling 2 Mini reads at **491 tok/s** (13.5k prompt) and writes at **42 tok/s** with the GSQ **IQ3_XS** pack in VRAM half the size of NVFP4 —
+> nearly **2× the writing speed** of the NVFP4 pack on one card. Details and the full table: [Single-P100 IQ3 numbers](#-single-p100-iq3-numbers-this-fork-up1c-iq).
+
 ---
 
 Scream P100 is a port of [Strata](https://github.com/Niko1221/Strata)'s all-cards split engine (`strata-split-2`, from
@@ -340,3 +344,28 @@ Each is credited in the [full guide](docs/GUIDE.md#credits-and-license) and [NOT
 
 MIT licensed, like Strata: see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). The Coder's expert list is Apache-2.0
 ([third_party/](third_party/)).
+
+---
+
+## 🔬 Single-P100 IQ3 numbers (this fork, `up1c-iq`)
+
+`engine-inkling2/src-1c` runs Inkling 2 Mini on **one** Tesla P100 at a full **65,536-token** context.
+Native IQ3 decode and prefill kernels (bit-exact against ggml reference) put the 10.6 GB GSQ IQ3_XS pack mostly in VRAM.
+A routing histogram (`INK2_ROUTLOG=1`) shows a 25-30× hotspot skew per layer, so a plan file (`INK2_1C_PLAN`) keeps the hottest experts resident
+and a weighted slot cache (`ECache`) streams the rest from pinned RAM.
+
+Measured 2026-11-26, same day, same stack, dspark MTP drafter, 1× P100 at 150 W:
+
+| Pack | read 13.5k | read 62k | write 12.6k | write 2.7k | write 62k | pack |
+|---|---|---|---|---|---|---|
+| **GSQ IQ3_XS** (production default here) | 490.8 | 359 | **41.9** | 47.1 | **35.2** | 10.6 GB |
+| AD IQ3_S (native kind-4, own plan) | 498.9 | – | 34.1 | 47.1 | – | 13.3 GB |
+| NVFP4-Q8_0 | **598.5** | **416** | 22.0 | 25.8 | 16.7 | 19.6 GB |
+
+tok/s on the strict `comp=400` decode probe (write), and on a 465-paragraph prompt rebuild (read).
+IQ3 nearly doubles the writing speed of NVFP4 because each token touches 8 experts and IQ3 moves fewer bytes per pick;
+NVFP4 keeps the reading crown because its tiles amortize the PCIe streaming over a whole chunk.
+The IQ3_XS hot-expert plan (`data/plan_1c.txt`) ships with the engine; per-pack plans come from `INK2_ROUTLOG` traffic.
+P100 has no reachable tensor cores for this work (ptxas rejects wmma/mma at sm_60), so these sit on the fp32 SIMT roof.
+
+Production unit: `systemd` `ink2.service` (engine + OpenAI front on :8090) + `ink2-stat.service` (live dashboard on :8091).
