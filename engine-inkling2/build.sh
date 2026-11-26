@@ -21,8 +21,8 @@ HOST_CXX=${HOST_CXX:-g++}
 GGML_DIR=${GGML_DIR:-/data/llama.cpp-master/build-cpu}
 echo "== ink2_v1 (nvcc, host compiler $HOST_CXX)"
 (cd src && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
-echo "== ink2_1c (one P100, nvcc, host compiler $HOST_CXX)"
-(cd src && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=2048 -o "$B/ink2_1c" ink2_v1.cu gguf_min.cpp -lcublas)
+echo "== ink2_1c (one P100, RING=4096: delltower tuning, 35K-64K reads need the bigger ring, nvcc, host compiler $HOST_CXX)"
+(cd src && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=4096 -o "$B/ink2_1c" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_1c.src1c (our src-1c line: native IQ3_S/ROUTLOG, IQ3 production packs)"
 (cd src-1c && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=4096 -I../src -o "$B/ink2_1c.src1c" ink2_v1.cu \
   ../src/gguf_min.cpp -lcublas -L"$GGML_DIR/bin" -Xlinker -rpath -Xlinker "$GGML_DIR/bin" -lggml-base)
