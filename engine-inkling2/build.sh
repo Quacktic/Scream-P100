@@ -21,7 +21,7 @@ GGML_DIR=${GGML_DIR:-/data/llama.cpp-master/build-cpu}
 echo "== ink2_v1 (nvcc, host compiler $HOST_CXX)"
 (cd src && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_1c (one P100, nvcc, host compiler $HOST_CXX)"
-(cd src-1c && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=2048 -I../src -o "$B/ink2_1c" ink2_v1.cu \
+(cd src-1c && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=4096 -I../src -o "$B/ink2_1c" ink2_v1.cu \
   ../src/gguf_min.cpp -lcublas -L"$GGML_DIR/bin" -Xlinker -rpath -Xlinker "$GGML_DIR/bin" -lggml-base)
 echo "== ink2_tpb (several conversations at once: slots and batches, nvcc, host compiler $HOST_CXX)"
 (cd src-tpb && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)

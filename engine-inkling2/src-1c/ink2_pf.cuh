@@ -941,17 +941,89 @@ __device__ __forceinline__ void iq_tile_s(const uint8_t* __restrict__ wrow, size
 // this matrix's rows (rows / F4M: gate_up 2 * FF_C = down N = 2304 here), blockIdx.y = the tile. cols must be a
 // multiple of F4K and of the format's block (gate_up N = 2304, down FF_C = 1152: an iq2 superblock is 256 values, an
 // mxfp4 block 32, a q2_0 block 64: true both ways).
+
+// iq_tile with 128 tokens a tile: same products, 8 tokens a thread, and the X stage loading 16 inputs a thread
+// (k_fp4_gemm2's loader shape). Shared goes to 32 KiB a block, which still fits two blocks an SM, so nothing
+// else pays for it. Bitwise the same sums as iq_tile<64>: the same FMAs in the same order.
+template <int TN, int KIND>
+__device__ __forceinline__ void iq_tile_w(const uint8_t* __restrict__ wrow, size_t rstride, int nsteps,
+                                          float (*ws)[F4M], float* xsm, const float* __restrict__ x, int ldx, int row0, int nk,
+                                          float* y, int ldy, int r0) {
+    static_assert(TN == 128, "the wide tile is 128 tokens");
+    constexpr int TT = TN / 16;   // tokens a thread
+    float (*xs)[TN] = (float (*)[TN]) xsm;
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    const int dr = threadIdx.x & (F4M - 1), dh = threadIdx.x >> 7;
+    const int tok = threadIdx.x >> 1, seg = (threadIdx.x & 1) * 16;   // 128 tokens, 16 inputs each
+    const uint8_t* wr = wrow + (size_t) dr * rstride;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + seg : nullptr;
+    IqStep<KIND> st;
+    float4 v0, v1, v2, v3;
+    auto load = [&](int ks) {
+        st.load(wr, ks * F4K + dh * 16);
+        v0 = v1 = v2 = v3 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (xr) {
+            v0 = __ldg((const float4*) (xr + ks * F4K));
+            v1 = __ldg((const float4*) (xr + ks * F4K + 4));
+            v2 = __ldg((const float4*) (xr + ks * F4K + 8));
+            v3 = __ldg((const float4*) (xr + ks * F4K + 12));
+        }
+    };
+    load(0);
+    float acc[8][TT];
+#pragma unroll
+    for (int a = 0; a < 8; ++a)
+#pragma unroll
+        for (int k = 0; k < TT; ++k) acc[a][k] = 0.0f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+        {
+            const int col = ks * F4K + dh * 16;
+            st.put(ws, col, dr, dh);
+            if (tok < TN) {
+                xs[seg + 0][tok] = v0.x; xs[seg + 1][tok] = v0.y; xs[seg + 2][tok] = v0.z; xs[seg + 3][tok] = v0.w;
+                xs[seg + 4][tok] = v1.x; xs[seg + 5][tok] = v1.y; xs[seg + 6][tok] = v1.z; xs[seg + 7][tok] = v1.w;
+                xs[seg + 8][tok] = v2.x; xs[seg + 9][tok] = v2.y; xs[seg + 10][tok] = v2.z; xs[seg + 11][tok] = v2.w;
+                xs[seg + 12][tok] = v3.x; xs[seg + 13][tok] = v3.y; xs[seg + 14][tok] = v3.z; xs[seg + 15][tok] = v3.w;
+            }
+        }
+        __syncthreads();
+        if (ks + 1 < nsteps) load(ks + 1);
+#pragma unroll 8
+        for (int k = 0; k < F4K; ++k) {
+            const float4 w0 = *(const float4*) &ws[k][ty * 8], w1 = *(const float4*) &ws[k][ty * 8 + 4];
+            const float w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            const float4 xa = *(const float4*) &xs[k][tx * TT], xb = *(const float4*) &xs[k][tx * TT + 4];
+            const float xx[TT] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int a = 0; a < 8; ++a)
+#pragma unroll
+                for (int kk = 0; kk < TT; ++kk) acc[a][kk] += w[a] * xx[kk];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TT; ++i) {
+        const int tk = tx * TT + i;
+        if (tk >= nk) continue;
+        float* yr = y + (size_t) (row0 + tk) * ldy + r0 + ty * 8;
+#pragma unroll
+        for (int a = 0; a < 8; ++a) yr[a] = acc[a][i];
+    }
+    __syncthreads();
+}
+
 template <int KIND>
 __global__ void __launch_bounds__(256) k_iq_gemm5(const uint8_t* const* ET, int cols, const FTile* tiles,
                                                   const float* x, int ldx, float* y, int ldy, int small = 1) {
     __shared__ __align__(16) float ws[F4K][F4M];
-    __shared__ __align__(16) float xs[F4K * F4N];
+    __shared__ __align__(16) float xs[F4K * 128];   // p38: room for the 128-token tiles (two blocks an SM either way)
     const FTile t = tiles[blockIdx.y];
     const int r0 = blockIdx.x * F4M, nsteps = cols / F4K;
     const size_t rstride = KIND == 0 ? (size_t) (cols >> 8) * IQB_XS : KIND == 1 ? (size_t) (cols >> 8) * IQB_2S
                                  : KIND == 2 ? (size_t) (cols >> 5) * IQB_MX : (size_t) (cols >> 6) * IQB_Q2;
     const uint8_t* wrow = ET[t.e] + (size_t) r0 * rstride;
-    if (t.nk > 32) iq_tile<64, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
+    if (t.nk > 64) iq_tile_w<128, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);   // p38
+    else if (t.nk > 32) iq_tile<64, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
     else if (t.nk > 16) iq_tile<32, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
     else if (t.nk > 8 || !small) iq_tile<16, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
     else if (t.nk > 4) iq_tile_s<8, 4, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
