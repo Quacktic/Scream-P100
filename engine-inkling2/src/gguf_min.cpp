@@ -25,6 +25,7 @@ GTypeInfo gtype_info(uint32_t t) {
         // iq3 (2026-11-25): the block sizes of the GSQ-RCO IQ3_XS pack's types (ggml's GGML_QUANT_SIZES table)
         case G_Q6_K: return {256, 210};
         case G_IQ2_XS: return {256, 74};
+        case G_IQ3_S: return {256, 110};
         case G_IQ2_S: return {256, 82};
         case G_MXFP4: return {32, 17};
         case G_Q2_0: return {64, 18};

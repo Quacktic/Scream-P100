@@ -90,6 +90,17 @@ static void hgb(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, in
 
 
 static FILE* g_rtrace = nullptr;   // p31: INK2_RTRACE
+// p47: INK2_ROUTLOG. Cumulative MoE routing histogram per (physical layer, expert). Off by default = no cost.
+static bool g_routlog = false;
+static unsigned long long g_hist[NPHYS][NE] = {};   // exact pick counts, prompt prefill + decode (draft rounds too)
+static void routlog_dump(const char* path) {   // lines "layer expert count", every nonzero cell, rewritten on demand
+    FILE* f = std::fopen(path, "w");
+    if (!f) return;
+    for (int l = 0; l < NPHYS; ++l)
+        for (int e = 0; e < NE; ++e)
+            if (g_hist[l][e]) std::fprintf(f, "%d %d %llu\n", l, e, g_hist[l][e]);
+    std::fclose(f);
+}
 static std::string g_draft_vocab;   // p13: --draft-vocab FILE (int32 count + token ids), "" = the whole vocabulary
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -111,6 +122,7 @@ void dequantize_row_iq2_xs(const void*, float*, int64_t);
 void dequantize_row_iq3_xxs(const void*, float*, int64_t);
 void dequantize_row_iq2_s(const void*, float*, int64_t);
 void dequantize_row_iq4_nl(const void*, float*, int64_t);
+void dequantize_row_iq3_s(const void*, float*, int64_t);   // p42: the AD pack's iq3_s experts, ggml's own decoder
 void dequantize_row_mxfp4(const void*, float*, int64_t);
 void dequantize_row_q2_0(const void*, float*, int64_t);
 void quantize_row_q8_0_ref(const float*, void*, int64_t);
@@ -126,6 +138,7 @@ Dq dq_of(uint32_t t) {
         case G_IQ3_XXS: return dequantize_row_iq3_xxs;
         case G_IQ2_S: return dequantize_row_iq2_s;
         case G_IQ4_NL: return dequantize_row_iq4_nl;
+        case G_IQ3_S: return dequantize_row_iq3_s;   // p42: re-encoded to NVFP4 by Conv like the other non-native kinds
         case G_MXFP4: return dequantize_row_mxfp4;
         case G_Q2_0: return dequantize_row_q2_0;
         default: return nullptr;
@@ -444,7 +457,10 @@ struct Engine {
     bool rows2 = getenv("INK2_ROWS2") != nullptr;   // p4b off: p4a's NVFP4 writing kernel
     bool gemm5 = getenv("INK2_GEMM5") ? atoi(getenv("INK2_GEMM5")) != 0 : true;
     int tile_s = getenv("INK2_TILE_S") ? atoi(getenv("INK2_TILE_S")) : 1;   // p24: expert tiles of 8 and 4 tokens for an expert's last few (0: 16-token tiles)
-    int iq128 = getenv("INK2_IQ128") ? atoi(getenv("INK2_IQ128")) : 1;   // p38: 128-token tiles first in the native prefill GEMM (0 = the 64/32/16 ladder)
+    int iq128 = getenv("INK2_IQ128") ? atoi(getenv("INK2_IQ128")) : 1;   // p38
+    int iqh = getenv("INK2_IQHALF") ? atoi(getenv("INK2_IQHALF")) : 0;   // p41 A1: f16-pair dequant tables in k_iq_gemm5 (products off by one fp16 rounding)
+    int iqmm = getenv("INK2_IQMMA") ? atoi(getenv("INK2_IQMMA")) : 0;   // p41 A2: the 128-token tile on mma.sync m16n8k16, f16 fragments, f32 sums
+    int iqmt = getenv("INK2_IQMT") ? atoi(getenv("INK2_IQMT")) : 0;   // p41 B1: T>1 windows read each picked expert once (k_mt_jobs + k_*_mt)   // p38: 128-token tiles first in the native prefill GEMM (0 = the 64/32/16 ladder)
     int xsplit = getenv("INK2_XSPLIT") ? std::max(1, std::min(PFB::XS_MAX, atoi(getenv("INK2_XSPLIT")))) : 4;   // p19d: slices of an exchange (1: xch_pf; 22. 11.: 2 / 3 / 4 = 14k 876 / 896 / 914)   // p19b: one block a tile of 64 / 32 / 16 tokens (0: k_fp4_gemm)
     bool pf_deq = getenv("INK2_PF_DEQ") != nullptr;  // p3c: NVFP4 experts of the reading path dequantized to f32 + cuBLAS (p3b)
     bool catm = getenv("INK2_CATM") ? atoi(getenv("INK2_CATM")) != 0 : false;   // p27: the input projections in one call a group of rows (23. 11.: 128 tokens 322 -> 320 ms, routing ties move: off)
@@ -742,8 +758,18 @@ struct Engine {
         const GTensor& dn = g.t("blk." + std::to_string(p) + ".ffn_down_exps.weight");
         return (gu.type == G_IQ2_XS || gu.type == G_IQ2_S) && (dn.type == G_MXFP4 || dn.type == G_Q2_0);
     }
+    bool iq3s_on() {   // p45: INK2_IQ3S_NATIVE=0 falls back to the p42 re-encode path; unset or 1 keeps native IQ3_S gate_up on
+        const char* e = getenv("INK2_IQ3S_NATIVE");
+        return e ? atoi(e) != 0 : true;
+    }
+    bool mixed_iq3s(int p) {   // p45: gate_up is the pack's own IQ3_S blocks the card reads (kind 4); down (IQ4_NL) re-encodes to NVFP4 (kind 2)
+        if (!iq3s_on() || getenv("INK2_NO_IQ")) return false;
+        const GTensor& gu = g.t("blk." + std::to_string(p) + ".ffn_gate_up_exps.weight");
+        const GTensor& dn = g.t("blk." + std::to_string(p) + ".ffn_down_exps.weight");
+        return gu.type == G_IQ3_S && !(dn.type == G_MXFP4 || dn.type == G_Q2_0);
+    }
     bool any_native() {   // iq3: one native layer is enough: the reading-path gate and ilv are global, the pack is judged as a whole
-        for (int p = 0; p < NPHYS; ++p) if (native_layer(p)) return true;
+        for (int p = 0; p < NPHYS; ++p) if (native_layer(p) || mixed_iq3s(p)) return true;
         return false;
     }
     size_t expert_bytes(int p) { size_t r = 0;   // gate_up + down of one expert of layer p, as experts() lays them out
@@ -755,6 +781,8 @@ struct Engine {
         // iq3: whatever is neither native nor plain Q8_0 arrives in the tier as NVFP4 bytes: directly, requantized from
         // Q8_0 (p35), or re-encoded by iq3::Conv (IQ3_XXS, IQ4_NL and friends of the GSQ-RCO pack). The size has to
         // follow what experts() laid out, or the expert cache (c.eb) reads past the pool.
+        if (mixed_iq3s(p))   // p45: native IQ3_S gate_up (110 B a 256-value superblock) + NVFP4-planar down (36 B a 64-value position)
+            r = (size_t) 2 * FF_C * (N / 256) * IQ_IQ3S_BS + (size_t) N * (FF_C / 64) * 36;
         if (gu.type == G_Q8_0 && !q8fp4) r = (size_t) 2 * FF_C * N + (size_t) 2 * FF_C * (N / 32) * 2 + (size_t) N * FF_C + (size_t) N * (FF_C / 32) * 2;
         if (r == 0) r = (size_t) 2 * FF_C * (N / 64) * 36 + (size_t) N * (FF_C / 64) * 36;
     if (getenv("INK2_IQ_DBG")) std::fprintf(stderr, "ebsz p%d ret=%zu\n", p, r);
@@ -775,6 +803,8 @@ struct Engine {
                                        // // old load-time path, kept as the fallback and as the A/B reference
                        p >= nat_lo && p <= nat_hi &&
                        (gug.type == G_IQ2_XS || gug.type == G_IQ2_S) && (dng.type == G_MXFP4 || dng.type == G_Q2_0);
+        const bool iqs3 = !nat && gug.type == G_IQ3_S && !(dng.type == G_MXFP4 || dng.type == G_Q2_0) &&   // p45: mixed gate_up-native layer
+                          iq3s_on() && !getenv("INK2_NO_IQ") && p >= nat_lo && p <= nat_hi;                // (gu kind 4, down kind 2 via cv)
         iq3::Conv cv;   // iq3: IQ3_XXS, IQ4_NL and friends still go through the load-time re-encode to NVFP4
         if (!nat && gug.type != G_NVFP4 && gug.type != G_Q8_0) cv.run(gug, dng, p);
         if (getenv("INK2_IQ3_DUMP") && p == 0 && !cv.bg.empty()) {   // iq3: layer 0's converted expert bytes + scales
@@ -786,11 +816,11 @@ struct Engine {
             for (int e = 0; e < 4; ++e) std::fprintf(h, "%g %g\n", cv.scg[e], cv.scd[e]);
             std::fclose(h);
         }
-        const GTensor& gu2 = !cv.bg.empty() ? cv.gu : gug;
+        const GTensor& gu2 = iqs3 ? gug : (!cv.bg.empty() ? cv.gu : gug);   // p45: a mixed layer keeps the file's IQ3_S gate_up rows (kind 4)
         const GTensor& dn2 = !cv.bg.empty() ? cv.dn : dng;
-        L.gu_kind = gu2.type == G_IQ2_XS ? 0 : gu2.type == G_IQ2_S ? 1 : 2;
+        L.gu_kind = gu2.type == G_IQ2_XS ? 0 : gu2.type == G_IQ2_S ? 1 : gu2.type == G_IQ3_S ? 4 : 2;
         L.dn_kind = dn2.type == G_MXFP4 ? 0 : dn2.type == G_Q2_0 ? 1 : 2;
-        if (nat && p == 0)
+        if ((nat || iqs3) && p == 0)
             std::fprintf(stderr, "ink2_v1: iq3: the file's experts are read on the card as they are (gu kind %d, dn kind %d)\n", L.gu_kind, L.dn_kind);
         if (gu2.type == G_NVFP4) {
             L.fp4 = true;
@@ -821,6 +851,30 @@ struct Engine {
                 CK(cudaMemcpy(a, sg.data, NE * 4, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(bsc, sd.data, NE * 4, cudaMemcpyHostToDevice));
             }
+            L.gu_s = a;
+            L.dn_s = bsc;
+        } else if (iqs3) {   // p45: gate_up stays the pack's own IQ3_S blocks (kind 4: no planar, escale 1.0, k_iq3s_rows3 reads them); down = cv's NVFP4, planarized like kind 2
+            L.fp4 = true;
+            const size_t rbg = gug.row_bytes(), rbd = dn2.row_bytes(), cb = (size_t) (FF_C / 64) * 36;
+            std::vector<uint8_t> ig((size_t) NE * 2 * FF_C * rbg), id((size_t) NE * N * cb);
+            for (int e = 0; e < NE; ++e) {
+                for (int h = 0; h < 2; ++h)
+                    std::memcpy(&ig[((size_t) e * 2 * FF_C + h * FF_C) * rbg], gug.data + ((size_t) e * 2 * FF + h * FF + c * FF_C) * rbg,
+                                (size_t) FF_C * rbg);
+                for (int r = 0; r < N; ++r)
+                    std::memcpy(&id[((size_t) e * N + r) * cb], dn2.data + ((size_t) e * N + r) * rbd + (size_t) c * cb, cb);
+            }
+            hg.swap(ig);   // gate_up: the file's IQ3_S rows go straight to k_iq3s_rows3 (no planar pass)
+            hd.resize(id.size());
+            fp4_to_planar(id.data(), hd.data(), (size_t) N, FF_C / 64, NE);   // down: NVFP4 planar, exactly like the kind-2 path
+            gb = hg.size() / NE;
+            db = hd.size() / NE;
+            float* a = (float*) alloc(K, NE * 4);   // gate_up escale 1.0: every IQ3_S block carries its own f16 d
+            float* bsc = (float*) alloc(K, NE * 4);
+            std::vector<float> one(NE, 1.0f);
+            CK(cudaMemcpy(a, one.data(), NE * 4, cudaMemcpyHostToDevice));
+            if (!cv.scd.empty()) CK(cudaMemcpy(bsc, cv.scd.data(), NE * 4, cudaMemcpyHostToDevice));
+            else { const GTensor& sd = g.t(b + "ffn_down_exps.scale"); CK(cudaMemcpy(bsc, sd.data, NE * 4, cudaMemcpyHostToDevice)); }
             L.gu_s = a;
             L.dn_s = bsc;
         } else if (nat) {   // iq3: the rows are already the shape k_*_rows3 want: no planar pass, no per-expert scale (the blocks carry their own)
@@ -1032,6 +1086,17 @@ struct Engine {
                 res[lp][e] = 1;
                 used += eb;
             }
+        }
+        if (getenv("INK2_PLLOG")) {   // p47: proof the resident SET changed: first 5 resident experts, every layer
+            std::fprintf(stderr, "ink2_1c: PLLOG plan=%s first5-per-layer:", getenv("INK2_1C_PLAN") ? getenv("INK2_1C_PLAN") : "(none)");
+            for (int lp = 0; lp < NPHYS; ++lp) {
+                std::fprintf(stderr, " L%d[", lp);
+                int shown = 0;
+                for (int e = 0; e < NE && shown < 5; ++e)
+                    if (res[lp][e]) { std::fprintf(stderr, shown ? " %d" : "%d", e); ++shown; }
+                std::fprintf(stderr, "]");
+            }
+            std::fprintf(stderr, "\n");
         }
         for (int lp = 0; lp < NPHYS; ++lp) {
             vt[K.c] = lp >= NPHYS - 4 ? "strokovnjaki-q8" : (lp >= LS && lp < LE ? "strokovnjaki-zanka" : "strokovnjaki-fp4");
@@ -1895,6 +1960,12 @@ struct Engine {
             for (int i = 0; i < nj; ++i) std::fprintf(g_rtrace, " %d", ti[i]);
             std::fprintf(g_rtrace, "\n");
         }
+        if (g_routlog) {   // p47: the decode picks (draft rounds too) into the histogram; a host copy each layer, gated = no cost when off
+            CK(cudaStreamSynchronize(K.st));
+            int dti[MAXT * TOPK];
+            CK(cudaMemcpy(dti, K.topi, (size_t) nj * 4, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < nj; ++i) ++g_hist[p][dti[i]];
+        }
         const int* perm = nullptr;
         if (T > 1 && fz && perm_on) {   // p11: a window's jobs in the kernels' block order by expert
             k_job_perm<<<1, MAXT * TOPK, 0, K.st>>>(K.jobs, nj, K.perm);
@@ -1915,10 +1986,20 @@ struct Engine {
             k_fp4_rows6<DNB, DNR><<<dim3(N / (4 * DNR), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
                                                                           K.EY, N, perm, L.dn_t);
         } else if (L.fp4 && !stare && !rows2) {   // p4b: contiguous tiles of 288 blocks a warp (INK2_FP4_ILV); iq3: or the pack's own iq blocks
+            if (T > 1 && iqmt)   // p41 B1: one job per (expert, up to 4 picks) instead of per pick; the same mjobs feed gate_up and down
+                k_mt_jobs<<<1, 128, 0, K.st>>>(K.topi, nj, K.mjobs, K.nmjobs);
             if (L.gu_kind == 0)   // iq3: IQ2_XS gate_up, 74 bytes a 256-value superblock
-                k_iq2xs_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
+            {
+                if (T > 1 && iqmt) k_iq2xs_mt<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.mjobs, K.nmjobs, K.GU, 2 * FF_C);
+                else k_iq2xs_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
+            }
             else if (L.gu_kind == 1)   // iq3: IQ2_S gate_up, 82 bytes a superblock
-                k_iq2s_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
+            {
+                if (T > 1 && iqmt) k_iq2s_mt<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.mjobs, K.nmjobs, K.GU, 2 * FF_C);
+                else k_iq2s_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
+            }
+            else if (L.gu_kind == 4)   // p45: native IQ3_S gate_up, 110 bytes a 256-value superblock, the file's layout straight off L.gu_t
+                k_iq3s_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
             else
                 k_fp4_rows3<36, 8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
                                                                            K.jobs, K.GU, 2 * FF_C);
@@ -1944,14 +2025,18 @@ struct Engine {
                 }
             }
             if (L.dn_kind == 0)   // iq3: MXFP4 down, 17 bytes a 32-value block, so 34 a 64-value position
-                k_mxfp4_rows3<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
-                                                                                                        K.EY, N);
+            {
+                if (T > 1 && iqmt) k_mxfp4_mt<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.mjobs, K.nmjobs, K.EY, N);
+                else k_mxfp4_rows3<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY, N);
+            }
             else if (L.dn_kind == 1)   // iq3: Q2_0 down, 18 bytes a 64-value block
-                k_q2_0_rows3<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
-                                                                                                       K.EY, N);
-            else
-                k_fp4_rows3<FF_C / 64, 288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N,
-                                                                                                            K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY, N);
+            {
+                if (T > 1 && iqmt) k_q2_0_mt<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.mjobs, K.nmjobs, K.EY, N);
+                else k_q2_0_rows3<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY, N);
+            }
+            else   // p45: the NVFP4 down of a mixed (kind-4 gate_up) layer: the planar tiered tile k_fp4_rows6 reads L.dn_t, like the kind-2 branch above
+                k_fp4_rows6<FF_C / 64, 288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N,
+                                                                                                            K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY, N, perm, L.dn_t);
         } else if (L.fp4 && !stare) {
             k_fp4_rows2<<<dim3(2 * FF_C / 8, nj), 256, N * 4, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, N, K.FN, N, 0, L.gu_s,
                                                                     K.jobs, K.GU, 2 * FF_C);
@@ -2565,16 +2650,23 @@ struct Engine {
     void iq_gemm5(Card& K, const LW& L, bool down, const FTile* tiles, int nt, const uint8_t* const* ET,
                   const float* x, int ldx, float* y, int ldy) {
         const dim3 grid(ldy / F4M, nt);
+        const int cols = down ? FF_C : N;
+        auto L_k = [&](auto Ktag) {   // p41 A1/A2: INK2_IQHALF picks the f16-pair put, INK2_IQMMA the tensor-core tile
+            constexpr int KD = decltype(Ktag)::value;
+            if (iqh) k_iq_gemm5<KD, true><<<grid, 256, 0, K.st>>>(ET, cols, tiles, x, ldx, y, ldy, tile_s);
+            else k_iq_gemm5<KD, false><<<grid, 256, 0, K.st>>>(ET, cols, tiles, x, ldx, y, ldy, tile_s);
+        };
         if (!down) {
-            if (L.gu_kind == 0) k_iq_gemm5<0><<<grid, 256, 0, K.st>>>(ET, N, tiles, x, ldx, y, ldy, tile_s);
-            else k_iq_gemm5<1><<<grid, 256, 0, K.st>>>(ET, N, tiles, x, ldx, y, ldy, tile_s);
+            if (L.gu_kind == 0) L_k(std::integral_constant<int, 0>{});
+            else if (L.gu_kind == 4) L_k(std::integral_constant<int, 4>{});   // p45: native IQ3_S gate_up reads the pack's own blocks in k_iq_gemm5
+            else L_k(std::integral_constant<int, 1>{});
         } else {
-            if (L.dn_kind == 0) k_iq_gemm5<2><<<grid, 256, 0, K.st>>>(ET, FF_C, tiles, x, ldx, y, ldy, tile_s);
-            else k_iq_gemm5<3><<<grid, 256, 0, K.st>>>(ET, FF_C, tiles, x, ldx, y, ldy, tile_s);
+            if (L.dn_kind == 0) L_k(std::integral_constant<int, 2>{});
+            else L_k(std::integral_constant<int, 3>{});
         }
     }
 
-    void experts_pf(Card& K, const LW& L, int C, bool comb = true) {   // p19d: comb false = without the last k_moe_comb (xch_pf2 makes it)
+    void experts_pf(Card& K, const LW& L, int C, bool comb = true, int lp = -1) {   // p19d: comb false = without the last k_moe_comb (xch_pf2 makes it); p47: lp = the physical layer, for INK2_ROUTLOG
         PFB& P = K.P;
         const int n = C * TOPK;
         const float one = 1.0f, zero = 0.0f;
@@ -2582,6 +2674,8 @@ struct Engine {
         k_exp_count<<<(n + 255) / 256, 256, 0, K.st>>>(P.topi, n, P.cnt);
         CK(cudaMemcpyAsync(P.h_cnt.data(), P.cnt, NE * 4, cudaMemcpyDeviceToHost, K.st));
         CK(cudaStreamSynchronize(K.st));
+        if (g_routlog && lp >= 0)   // p47: the chunk's per-expert pick counts are exact, add them to the layer's histogram
+            for (int e = 0; e < NE; ++e) g_hist[lp][e] += (unsigned long long) P.h_cnt[e];
         P.h_offs[0] = 0;
         for (int e = 0; e < NE; ++e) P.h_offs[e + 1] = P.h_offs[e] + P.h_cnt[e];
         CK(cudaMemcpyAsync(P.offs, P.h_offs.data(), (NE + 1) * 4, cudaMemcpyHostToDevice, K.st));
@@ -2604,7 +2698,16 @@ struct Engine {
             if (comb) moe_comb(K, L, 0, C);
             return;
         }
-        if (L.nres < NE && P.stg[0] && !pf_deq && gemm5 && (!ilv || L.fp4) && !gemm2 && (L.fp4 || q8g)) {   // p31; p36: also the kind 2 layers of a native pack
+        if (ilv && L.fp4 && L.gu_kind == 4 && gemm5 && !pf_deq && !gemm2 && L.nres == NE) {   // p45: all experts on the card: native IQ3_S gate_up via k_iq_gemm5 (kind 4, L.gu_t) + NVFP4 down via k_fp4_gemm5 (L.dn_t); no staging needed
+            const int nt = fp4_tiles(P.h_offs.data(), P.h_tiles.data());
+            CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
+            iq_gemm5(K, L, false, P.tiles, nt, L.gu_t, P.Xg, N, P.GU, (int) gu_rows);
+            k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.gu_s, situ_b, situ_lb);
+            k_fp4_gemm5<<<dim3(N / F4M, nt), 256, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, P.tiles, P.HH, FF_C, P.EY, N, tile_s, L.dn_t);
+            if (comb) moe_comb(K, L, 0, C);
+            return;
+        }
+        if (L.nres < NE && P.stg[0] && !pf_deq && gemm5 && (!ilv || L.fp4) && !gemm2 && (L.fp4 || q8g)) {   // p31; p36: also the kind 2 layers of a native pack; p45: a kind 4 layer stages its RAM experts too
             experts_pf_staged(K, L, C);
             if (comb) moe_comb(K, L, 0, C);
             return;
@@ -2678,8 +2781,9 @@ struct Engine {
         const int n = C * TOPK;
         const size_t gu_rows = 2 * FF_C, gu_e = gu_rows * N, dn_e = (size_t) N * FF_C;
         const bool nat = L.gu_kind < 2;   // p36: a native layer stages the pack's own bytes: gate_up a 74 / 82 B superblock per 256 values, down a 34 / 18 B pair per 64 values
-        const size_t gb = nat ? gu_rows * (size_t) (N / 256) * (L.gu_kind ? IQ_IQ2S_BS : IQ_XS_BS)
-                      : L.fp4 ? gu_rows * (N / 64) * 36 : gu_e + gu_rows * (N / 32) * 2;
+        const bool nat_gu = nat || L.gu_kind == 4;   // p45: kind 4 (native IQ3_S gate_up) stages the pack's own 110 B blocks too
+        const size_t gb = nat_gu ? gu_rows * (size_t) (N / 256) * (L.gu_kind == 4 ? IQ_IQ3S_BS : L.gu_kind ? IQ_IQ2S_BS : IQ_XS_BS)
+                         : L.fp4 ? gu_rows * (N / 64) * 36 : gu_e + gu_rows * (N / 32) * 2;
         const size_t db = nat ? (size_t) N * (FF_C / 64) * (L.dn_kind ? IQ_Q2_BS : 2 * IQ_MX_BS)
                       : L.fp4 ? (size_t) N * (FF_C / 64) * 36 : dn_e + (size_t) N * (FF_C / 32) * 2;
         std::vector<char> inv(NE, 0);
@@ -2693,15 +2797,16 @@ struct Engine {
         int nt = 0;
         auto tiles_of = [&](auto pick) {   // fp4_tiles() for the experts pick(e) chooses: 64-token tiles, then 32s, then 16s
             const int s = nt;
-            const int npass = iq128 ? 4 : 3;   // p38: 128-token tiles first, the widest blocks launched first
+            const int w128 = iq128 || iqmm;   // p41 A2: the mma tile wants 128-token tiles too
+            const int npass = w128 ? 4 : 3;   // p38: 128-token tiles first, the widest blocks launched first
             for (int pass = 0; pass < npass; ++pass)
                 for (int e = 0; e < NE; ++e) {
                     if (!pick(e)) continue;
                     const int cnt = P.h_offs[e + 1] - P.h_offs[e];
                     for (int q = 0; q < cnt;) {
-                        const int left = cnt - q, tn = iq128 ? (left > 96 ? 128 : left > 32 ? 64 : left > 16 ? 32 : 16)
+                        const int left = cnt - q, tn = w128 ? (left > 96 ? 128 : left > 32 ? 64 : left > 16 ? 32 : 16)
                                                  : (left > 32 ? 64 : left > 16 ? 32 : 16);
-                        const int want = iq128 ? (pass == 0 ? 128 : pass == 1 ? 64 : pass == 2 ? 32 : 16)
+                        const int want = w128 ? (pass == 0 ? 128 : pass == 1 ? 64 : pass == 2 ? 32 : 16)
                                    : (pass == 0 ? 64 : pass == 1 ? 32 : 16);
                         if (tn == want) P.h_tiles[nt++] = FTile{e, P.h_offs[e] + q, std::min(tn, left)};
                         q += tn;
@@ -2737,7 +2842,8 @@ struct Engine {
         auto gemm = [&](int t0, int t1, bool down, const uint8_t* const* ET) {
             if (t1 <= t0) return;
             const dim3 grid(down ? N / F4M : (unsigned) (gu_rows / F4M), t1 - t0);
-            if (nat) {   // p36: the pack's own experts off the same tile list and (staged) base tables
+            const bool nat_e = down ? (L.dn_kind < 2) : (L.gu_kind < 2 || L.gu_kind == 4);   // p36 native blocks; p45: kind 4 gate_up is native too, its NVFP4 down is not
+            if (nat_e) {   // p36: the pack's own experts off the same tile list and (staged) base tables
                 if (down) iq_gemm5(K, L, true, P.tiles + t0, t1 - t0, ET, P.HH, FF_C, P.EY, N);
                 else iq_gemm5(K, L, false, P.tiles + t0, t1 - t0, ET, P.Xg, N, P.GU, (int) gu_rows);
             } else if (L.fp4) {
@@ -2873,7 +2979,7 @@ struct Engine {
         rmsC(f, L.ffn_norm, P.FN);
         sgemm(K, L.gate_inp, NE, N, P.FN, N, P.lg, NE, C);
         k_route<<<C, NE, 0, K.st>>>(P.lg, L.probs_b, wscale, P.topi, P.topw);
-        experts_pf(K, L, C, xsplit <= 1);
+        experts_pf(K, L, C, xsplit <= 1, p);   // p47: p = the physical layer, so the histogram cell matches place_experts' lp
         if (xsplit > 1)   // p19d
             xch_pf2(K, P.MO, C, [&](int r0, int r1) { moe_comb(K, L, r0, r1); });
         else
@@ -3725,6 +3831,7 @@ static int serve(Engine& e, const std::string& path, int eos) {
                              (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints);   // noeos: a fixed length
             g_pf = std::function<void(int)>();   // p-f: reading is over
             if (tp::on) tp::report("req");   // p37: where the milliseconds went
+            if (g_routlog && getenv("INK2_ROUDUMP")) routlog_dump(getenv("INK2_ROUDUMP"));   // p47: cumulative counts after every request (signal-free)
             rep = "{\"tokens\": [";
             for (size_t i = 0; i < g.out.size(); ++i) rep += (i ? ", " : "") + std::to_string(g.out[i]);
             char hd[640];
@@ -3753,6 +3860,7 @@ int main(int argc, char** argv) {
     using namespace ink2;
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     if (getenv("INK2_RTRACE")) g_rtrace = std::fopen(getenv("INK2_RTRACE"), "a");   // p31
+    if (getenv("INK2_ROUTLOG")) g_routlog = true;   // p47: the routing histogram (INK2_ROUDUMP=<path> writes it after every request)
     if (getenv("INK2_TPROF")) tp::on = true;   // p37: the section timer (events, no waits in the hot paths)
     signal(SIGPIPE, SIG_IGN);   // p15: a client that left makes write() fail instead of ending the server   // lazy loading can sync a context on a kernel's first launch (a cross-card wait deadlocks)
     std::string model, tokens, dump, sock, logits_out, mtp;   // --mtp F: the DSpark drafter (dspark-Inkling-2-Mini-Q8_0.gguf)   // --logits F: the last row's logits after the prompt (logiti.bin format)
