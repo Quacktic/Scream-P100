@@ -4,6 +4,7 @@
 // bias from a table R.B (d = 0..EXT, the last column 0) and the sink.
 #pragma once
 #include "ink2_kern.cuh"
+#include "iq_tables.cuh"   // p36: k_iq_gemm5 decodes the grid codebooks (the same tables ink2_iq.cuh uses)
 
 #include <algorithm>
 
@@ -722,6 +723,240 @@ __global__ void __launch_bounds__(256) k_q8_gemm5(const int8_t* __restrict__ Q, 
         q8_tile_s<4, 2>(qrow, drow, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
 }
 
+
+// p36: the tile GEMM k_fp4_gemm5 for the pack's own quantization blocks (ink2_iq.cuh's IQ2_XS / IQ2_S gate_up and
+// MXFP4 / Q2_0 down). Same tile list, same shared-memory product loop, but the expert bytes come through the p30 base
+// table ET and the weights are decoded here instead of read as nvfp4. A thread (row dr, half dh) owns the 16 values
+// ks * F4K + dh * 16 + 0..15 of its row; those 16 always sit inside ONE 16-value group of one block, so each thread
+// carries its own scale word: two iq2 codes, 16 mxfp4 nibbles, or 16 q2 two-bit codes. The byte layout is ggml's,
+// the same one k_iq_rows3 reads for the writing path. KIND: 0 = IQ2_XS, 1 = IQ2_S, 2 = MXFP4, 3 = Q2_0.
+constexpr int IQB_XS = 74, IQB_2S = 82, IQB_MX = 17, IQB_Q2 = 18;   // ink2_iq.cuh's sizes; its header comes after this one, so they are repeated here
+static __device__ __forceinline__ float iq_scale4(float d, unsigned nib) { return d * (0.5f + (float) nib) * 0.25f; }
+
+template <int KIND>
+struct IqStep {                        // one row's 16-value piece of one step: load() grabs the bytes, put() decodes them into ws
+    uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    float dsc = 0.f;
+    __device__ __forceinline__ void load(const uint8_t* wr, int col) {
+        if constexpr (KIND == 0) {      // IQ2_XS: a 74 B superblock per 256 values, the 16 values are 2 of its 32 u16 codes
+            const uint8_t* sb = wr + (size_t) (col >> 8) * IQB_XS;
+            const uint16_t* cc = (const uint16_t*) (sb + 2 + ((col & 255) >> 2));
+            a0 = (uint32_t) __ldg(cc) | ((uint32_t) __ldg(cc + 1) << 16);
+            a1 = __ldg((const uint16_t*) (sb + 66 + ((col >> 6) & 3) * 2));
+            dsc = __half2float(__ldg((const __half*) sb));
+        } else if constexpr (KIND == 1) {   // IQ2_S: 82 B: grid low bytes at +2, signs at +34, qh + 2 x sc words in the second half
+            const uint8_t* sb = wr + (size_t) (col >> 8) * IQB_2S;
+            const int ip = (col & 255) >> 3, q = (col >> 6) & 3;
+            a0 = __ldg((const uint16_t*) (sb + 2 + ip));
+            a1 = __ldg((const uint16_t*) (sb + 34 + ip));
+            a2 = (uint32_t) __ldg((const uint16_t*) (sb + 66 + 2 * q)) | ((uint32_t) __ldg((const uint16_t*) (sb + 74 + 2 * q)) << 16);
+            dsc = __half2float(__ldg((const __half*) sb));
+        } else if constexpr (KIND == 2) {   // MXFP4: one 17 B block per step: E8M0 exponent, then 16 code bytes (dh picks the nibble half)
+            const uint8_t* bp = wr + (size_t) (col >> 5) * IQB_MX;
+            dsc = ldexpf(0.5f, (int) __ldg(bp) - 127);
+            const uint8_t* cc = bp + 1;
+            a0 = (uint32_t) __ldg(cc) | ((uint32_t) __ldg(cc + 1) << 8) | ((uint32_t) __ldg(cc + 2) << 16) | ((uint32_t) __ldg(cc + 3) << 24);
+            a1 = (uint32_t) __ldg(cc + 4) | ((uint32_t) __ldg(cc + 5) << 8) | ((uint32_t) __ldg(cc + 6) << 16) | ((uint32_t) __ldg(cc + 7) << 24);
+            a2 = (uint32_t) __ldg(cc + 8) | ((uint32_t) __ldg(cc + 9) << 8) | ((uint32_t) __ldg(cc + 10) << 16) | ((uint32_t) __ldg(cc + 11) << 24);
+            a3 = (uint32_t) __ldg(cc + 12) | ((uint32_t) __ldg(cc + 13) << 8) | ((uint32_t) __ldg(cc + 14) << 16) | ((uint32_t) __ldg(cc + 15) << 24);
+        } else {                        // Q2_0: an 18 B block per 64 values: d, then 16 code bytes (4 cover a step); the value is (code - 1) * d
+            const uint8_t* bp = wr + (size_t) (col >> 6) * IQB_Q2;
+            dsc = __half2float(__ldg((const __half*) bp));
+            const uint8_t* cc = bp + 2 + ((col & 63) >> 2);
+            a0 = (uint32_t) __ldg(cc) | ((uint32_t) __ldg(cc + 1) << 8) | ((uint32_t) __ldg(cc + 2) << 16) | ((uint32_t) __ldg(cc + 3) << 24);
+        }
+    }
+    __device__ __forceinline__ void put(float (*ws)[F4M], int col, int dr, int dh) const {
+        float wv[16];
+        if constexpr (KIND == 0) {
+            const int g = (col >> 4) & 3;                                  // the 16 values are group g of the superblock's quarter
+            const float dd = iq_scale4(dsc, (a1 >> (8 * (g >> 1) + 4 * (g & 1))) & 0xFu);
+            const unsigned c0 = a0 & 0xFFFFu, c1 = a0 >> 16;
+            const uint64_t gr0 = iqtd::iq2xs_grid[c0 & 511], gr1 = iqtd::iq2xs_grid[c1 & 511];
+            const unsigned s0 = iqtd::ksigns_iq2xs[c0 >> 9], s1 = iqtd::ksigns_iq2xs[c1 >> 9];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                wv[j] = (float) (unsigned) ((gr0 >> (8 * j)) & 0xFFu) * ((s0 >> j) & 1u ? -1.f : 1.f) * dd;
+                wv[8 + j] = (float) (unsigned) ((gr1 >> (8 * j)) & 0xFFu) * ((s1 >> j) & 1u ? -1.f : 1.f) * dd;
+            }
+        } else if constexpr (KIND == 1) {
+            const int g = (col >> 4) & 3, ip = (col & 255) >> 3;           // code pair 2g / 2g+1 of the quarter: consecutive even pairs
+            const unsigned qh = a2 & 0xFFFFu;                              // a2 = qh | sc << 16
+            const float dd = iq_scale4(dsc, (a2 >> (16 + 8 * (g >> 1) + 4 * (g & 1))) & 0xFu);
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                const int i2 = (ip + cc) & 7;
+                const unsigned hb = (i2 >> 2) ? (qh >> 8) : (qh & 0xFFu);
+                const unsigned gi = cc ? (a0 >> 8) : (a0 & 0xFFu);
+                const uint64_t gr = iqtd::iq2s_grid[gi | ((hb << (8 - 2 * (i2 & 3))) & 0x300u)];
+                const unsigned sgn = cc ? (a1 >> 8) : (a1 & 0xFFu);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    wv[8 * cc + j] = (float) (unsigned) ((gr >> (8 * j)) & 0xFFu) * ((sgn >> j) & 1u ? -1.f : 1.f) * dd;
+            }
+        } else if constexpr (KIND == 2) {
+            const uint32_t cw[4] = {a0, a1, a2, a3};
+#pragma unroll
+            for (int a = 0; a < 16; ++a) {
+                const unsigned cb = (cw[a >> 2] >> (8 * (a & 3))) & 0xFFu;
+                wv[a] = (float) (int) iqtd::kvalues_mxfp4[dh ? (cb >> 4) : (cb & 15u)] * dsc;
+            }
+        } else {
+#pragma unroll
+            for (int a = 0; a < 16; ++a) wv[a] = ((float) ((int) ((a0 >> (2 * a)) & 3u) - 1)) * dsc;
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) ws[dh * 16 + j][dr] = wv[j];
+    }
+};
+
+// fp4_tile's loop with the bytes of IqStep: prefetch, unpack to ws, the same products. TN in {64, 32, 16}.
+template <int TN, int KIND>
+__device__ __forceinline__ void iq_tile(const uint8_t* __restrict__ wrow, size_t rstride, int nsteps,
+                                        float (*ws)[F4M], float* xsm, const float* __restrict__ x, int ldx, int row0, int nk,
+                                        float* y, int ldy, int r0) {
+    constexpr int TT = TN / 16;   // tokens a thread
+    float (*xs)[TN] = (float (*)[TN]) xsm;
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    const int dr = threadIdx.x & (F4M - 1), dh = threadIdx.x >> 7;
+    const int tok = threadIdx.x >> 2, seg = (threadIdx.x & 3) * 8;
+    const uint8_t* wr = wrow + (size_t) dr * rstride;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + seg : nullptr;
+    IqStep<KIND> st;
+    float4 v0, v1;
+    auto load = [&](int ks) {
+        st.load(wr, ks * F4K + dh * 16);
+        v0 = v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (xr) {
+            v0 = __ldg((const float4*) (xr + ks * F4K));
+            v1 = __ldg((const float4*) (xr + ks * F4K + 4));
+        }
+    };
+    load(0);
+    float acc[8][TT];
+#pragma unroll
+    for (int a = 0; a < 8; ++a)
+#pragma unroll
+        for (int k = 0; k < TT; ++k) acc[a][k] = 0.0f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+        {
+            const int col = ks * F4K + dh * 16;
+            st.put(ws, col, dr, dh);
+            if (tok < TN) {
+                xs[seg + 0][tok] = v0.x; xs[seg + 1][tok] = v0.y; xs[seg + 2][tok] = v0.z; xs[seg + 3][tok] = v0.w;
+                xs[seg + 4][tok] = v1.x; xs[seg + 5][tok] = v1.y; xs[seg + 6][tok] = v1.z; xs[seg + 7][tok] = v1.w;
+            }
+        }
+        __syncthreads();
+        if (ks + 1 < nsteps) load(ks + 1);
+#pragma unroll 8
+        for (int k = 0; k < F4K; ++k) {
+            const float4 w0 = *(const float4*) &ws[k][ty * 8], w1 = *(const float4*) &ws[k][ty * 8 + 4];
+            const float w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            float xx[TT];
+            if constexpr (TT == 4) {
+                const float4 xv = *(const float4*) &xs[k][tx * 4];
+                xx[0] = xv.x; xx[1] = xv.y; xx[2] = xv.z; xx[3] = xv.w;
+            } else if constexpr (TT == 2) {
+                const float2 xv = *(const float2*) &xs[k][tx * 2];
+                xx[0] = xv.x; xx[1] = xv.y;
+            } else {
+                xx[0] = xs[k][tx];
+            }
+#pragma unroll
+            for (int a = 0; a < 8; ++a)
+#pragma unroll
+                for (int kk = 0; kk < TT; ++kk) acc[a][kk] += w[a] * xx[kk];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TT; ++i) {
+        const int tk = tx * TT + i;
+        if (tk >= nk) continue;
+        float* yr = y + (size_t) (row0 + tk) * ldy + r0 + ty * 8;
+#pragma unroll
+        for (int a = 0; a < 8; ++a) yr[a] = acc[a][i];
+    }
+    __syncthreads();
+}
+
+// q8_tile_s's shape with iq bytes: 256 threads = F4M / RT row groups x TN tokens. TN in {8, 4}, RT in {4, 2}.
+template <int TN, int RT, int KIND>
+__device__ __forceinline__ void iq_tile_s(const uint8_t* __restrict__ wrow, size_t rstride, int nsteps,
+                                          float (*ws)[F4M], float* xsm, const float* __restrict__ x, int ldx, int row0, int nk,
+                                          float* y, int ldy, int r0) {
+    static_assert(F4M / RT * TN == 256, "one thread per row group and token");
+    float (*xs)[TN] = (float (*)[TN]) xsm;
+    const int ty = threadIdx.x / TN, tx = threadIdx.x % TN;
+    const int dr = threadIdx.x & (F4M - 1), dh = threadIdx.x >> 7;
+    const int tok = threadIdx.x >> 2, seg = (threadIdx.x & 3) * 8;
+    const uint8_t* wr = wrow + (size_t) dr * rstride;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + seg : nullptr;
+    IqStep<KIND> st;
+    float4 v0, v1;
+    auto load = [&](int ks) {
+        st.load(wr, ks * F4K + dh * 16);
+        v0 = v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (xr) {
+            v0 = __ldg((const float4*) (xr + ks * F4K));
+            v1 = __ldg((const float4*) (xr + ks * F4K + 4));
+        }
+    };
+    load(0);
+    float acc[RT];
+#pragma unroll
+    for (int a = 0; a < RT; ++a) acc[a] = 0.f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+        {
+            const int col = ks * F4K + dh * 16;
+            st.put(ws, col, dr, dh);
+            if (tok < TN) {
+                xs[seg + 0][tok] = v0.x; xs[seg + 1][tok] = v0.y; xs[seg + 2][tok] = v0.z; xs[seg + 3][tok] = v0.w;
+                xs[seg + 4][tok] = v1.x; xs[seg + 5][tok] = v1.y; xs[seg + 6][tok] = v1.z; xs[seg + 7][tok] = v1.w;
+            }
+        }
+        __syncthreads();
+        if (ks + 1 < nsteps) load(ks + 1);
+#pragma unroll 8
+        for (int k = 0; k < F4K; ++k) {
+            const float* wr_ = &ws[k][ty * RT];
+            float xx[1];
+            if constexpr (TN == 8) xx[0] = xs[k][tx];
+            else { const float2 xv = *(const float2*) &xs[k][tx * 2]; acc[0] += wr_[0] * xv.x + wr_[1] * xv.y; continue; }
+#pragma unroll
+            for (int a = 0; a < RT; ++a) acc[a] += wr_[a] * xx[0];
+        }
+    }
+    if (tx < nk) {
+        float* yr = y + (size_t) (row0 + tx) * ldy + r0 + ty * RT;
+#pragma unroll
+        for (int a = 0; a < RT; ++a) yr[a] = acc[a];
+    }
+    __syncthreads();
+}
+
+// k_fp4_gemm5 for the pack's own experts: ET = the p30 base table (L.gu_t / L.dn_t), blockIdx.x = a column block of
+// this matrix's rows (rows / F4M: gate_up 2 * FF_C = down N = 2304 here), blockIdx.y = the tile. cols must be a
+// multiple of F4K and of the format's block (gate_up N = 2304, down FF_C = 1152: an iq2 superblock is 256 values, an
+// mxfp4 block 32, a q2_0 block 64: true both ways).
+template <int KIND>
+__global__ void __launch_bounds__(256) k_iq_gemm5(const uint8_t* const* ET, int cols, const FTile* tiles,
+                                                  const float* x, int ldx, float* y, int ldy, int small = 1) {
+    __shared__ __align__(16) float ws[F4K][F4M];
+    __shared__ __align__(16) float xs[F4K * F4N];
+    const FTile t = tiles[blockIdx.y];
+    const int r0 = blockIdx.x * F4M, nsteps = cols / F4K;
+    const size_t rstride = KIND == 0 ? (size_t) (cols >> 8) * IQB_XS : KIND == 1 ? (size_t) (cols >> 8) * IQB_2S
+                                 : KIND == 2 ? (size_t) (cols >> 5) * IQB_MX : (size_t) (cols >> 6) * IQB_Q2;
+    const uint8_t* wrow = ET[t.e] + (size_t) r0 * rstride;
+    if (t.nk > 32) iq_tile<64, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 16) iq_tile<32, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 8 || !small) iq_tile<16, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 4) iq_tile_s<8, 4, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else iq_tile_s<4, 2, KIND>(wrow, rstride, nsteps, ws, xs, x, ldx, t.row0, t.nk, y, ldy, r0);
+}
 
 constexpr int F4N2 = 128;   // p3e: 128 tokens a tile, 8 rows x 8 tokens a thread
 template <bool PLANAR>

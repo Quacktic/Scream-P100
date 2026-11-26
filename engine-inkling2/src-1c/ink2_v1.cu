@@ -1271,12 +1271,11 @@ struct Engine {
         if (pfc + SWA - 1 > RING) throw std::runtime_error("INK2_PF_CHUNK: a chunk and its window (RING - SWA + 1) do not fit the ring");   // p31
         if (getenv("INK2_PF_MIN")) pf_min = std::max(1, atoi(getenv("INK2_PF_MIN")));
         if (getenv("INK2_PF_OFF")) pf_min = 1 << 30;
-        if (!getenv("INK2_NO_IQ") && any_native()) {   // iq3: k_fp4_gemm5 has no iq variant yet, so the chunked reading gate stays shut for a native pack:
-            pf_min = 1 << 30; // prompts run in windows (80-110 tok/s). INK2_IQ_PF=1 opens it anyway, at the risk of the old engine's garbage answers.
-            if (getenv("INK2_IQ_PF")) pf_min = getenv("INK2_PF_MIN") ? std::max(1, atoi(getenv("INK2_PF_MIN"))) : 31;
-            ilv = true;       // iq3: the native layers then dispatch to k_*_rows3, the kernels that read the file's layout; kind 2 layers stay on rows7 / rows6
-            std::fprintf(stderr, "ink2_v1: iq3: native expert blocks: the chunked reading path is %s (prompts run in windows)\n",
-                         pf_min < (1 << 30) ? "OPEN (INK2_IQ_PF=1, answers unproven)" : "shut");
+        if (!getenv("INK2_NO_IQ") && any_native()) {   // iq3: p36 gave the chunked pass its k_iq_gemm5, so a native pack reads in chunks like any other pack:
+            ilv = true;       // iq3: the native layers dispatch to k_*_rows3 (writing) and k_iq_gemm5 (reading); kind 2 layers keep the nvfp4 kernels
+            if (getenv("INK2_IQ_PF_OFF")) pf_min = 1 << 30;   // the window path stays reachable: INK2_IQ_PF_OFF=1 shuts the chunked pass again
+            std::fprintf(stderr, "ink2_v1: iq3: native expert blocks: the chunked reading path is %s\n",
+                         pf_min < (1 << 30) ? "open (k_iq_gemm5)" : "shut (INK2_IQ_PF_OFF: prompts run in windows)");
         }
         if (!ilv && (pf_deq || stare || rows2 || getenv("INK2_ROWS3")))
             throw std::runtime_error("INK2_PF_DEQ / INK2_STARE / INK2_ROWS2 / INK2_ROWS3 read interleaved experts: add INK2_FP4_ILV=1");
@@ -2475,6 +2474,19 @@ struct Engine {
                             &zero, Pa + (size_t) nfull * qs * HD, HD);
         }
     }
+    // p36: k_iq_gemm5 for one matrix of a native layer: gate_up is 2 * FF_C rows (ldy), down is N rows; a grid of ldy / F4M column blocks
+    void iq_gemm5(Card& K, const LW& L, bool down, const FTile* tiles, int nt, const uint8_t* const* ET,
+                  const float* x, int ldx, float* y, int ldy) {
+        const dim3 grid(ldy / F4M, nt);
+        if (!down) {
+            if (L.gu_kind == 0) k_iq_gemm5<0><<<grid, 256, 0, K.st>>>(ET, N, tiles, x, ldx, y, ldy, tile_s);
+            else k_iq_gemm5<1><<<grid, 256, 0, K.st>>>(ET, N, tiles, x, ldx, y, ldy, tile_s);
+        } else {
+            if (L.dn_kind == 0) k_iq_gemm5<2><<<grid, 256, 0, K.st>>>(ET, FF_C, tiles, x, ldx, y, ldy, tile_s);
+            else k_iq_gemm5<3><<<grid, 256, 0, K.st>>>(ET, FF_C, tiles, x, ldx, y, ldy, tile_s);
+        }
+    }
+
     void experts_pf(Card& K, const LW& L, int C, bool comb = true) {   // p19d: comb false = without the last k_moe_comb (xch_pf2 makes it)
         PFB& P = K.P;
         const int n = C * TOPK;
@@ -2490,12 +2502,27 @@ struct Engine {
         k_exp_fill<<<(n + 255) / 256, 256, 0, K.st>>>(P.topi, n, P.offs, P.cursor, P.slotrow, P.rowtok, P.rowexp);
         k_gather_rows<<<(unsigned) (((size_t) n * (N / 4) + 255) / 256), 256, 0, K.st>>>(P.FN, P.rowtok, n, P.Xg);
         const size_t gu_rows = 2 * FF_C, gu_e = gu_rows * N, dn_e = (size_t) N * FF_C;
-        if (L.nres < NE && P.stg[0] && !pf_deq && gemm5 && !ilv && !gemm2 && (L.fp4 || q8g)) {   // p31
+        const bool iqg = ilv && L.fp4 && L.gu_kind < 2 && gemm5 && !pf_deq && !gemm2;   // p36: k_iq_gemm5 reads the pack's own blocks off the tile list
+        if (iqg && L.nres < NE && P.stg[0]) {   // p36: a tiered native layer: the p31 staging, then the tiles through k_iq_gemm5
             experts_pf_staged(K, L, C);
             if (comb) moe_comb(K, L, 0, C);
             return;
         }
-        if (L.fp4 && !pf_deq && gemm5 && !ilv && !gemm2) {   // p19b: the tile list from the counts the host has already
+        if (iqg) {   // p36: every expert on the card: one tile list, k_iq_gemm5 twice (gate_up kind 0 / 1, down kind 2 / 3 off L.gu_t / L.dn_t)
+            const int nt = fp4_tiles(P.h_offs.data(), P.h_tiles.data());
+            CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
+            iq_gemm5(K, L, false, P.tiles, nt, L.gu_t, P.Xg, N, P.GU, (int) gu_rows);
+            k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.gu_s, situ_b, situ_lb);
+            iq_gemm5(K, L, true, P.tiles, nt, L.dn_t, P.HH, FF_C, P.EY, N);
+            if (comb) moe_comb(K, L, 0, C);
+            return;
+        }
+        if (L.nres < NE && P.stg[0] && !pf_deq && gemm5 && (!ilv || L.fp4) && !gemm2 && (L.fp4 || q8g)) {   // p31; p36: also the kind 2 layers of a native pack
+            experts_pf_staged(K, L, C);
+            if (comb) moe_comb(K, L, 0, C);
+            return;
+        }
+        if (L.fp4 && !pf_deq && gemm5 && (!ilv || L.gu_kind == 2) && !gemm2) {   // p19b: the tile list from the counts the host has already
             const int nt = fp4_tiles(P.h_offs.data(), P.h_tiles.data());
             CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
             k_fp4_gemm5<<<dim3(gu_rows / F4M, nt), 256, 0, K.st>>>(L.gu, gu_rows * (N / 64) * 36, (int) gu_rows, N, P.tiles, P.Xg, N, P.GU, (int) gu_rows, tile_s,
@@ -2563,8 +2590,11 @@ struct Engine {
         PFB& P = K.P;
         const int n = C * TOPK;
         const size_t gu_rows = 2 * FF_C, gu_e = gu_rows * N, dn_e = (size_t) N * FF_C;
-        const size_t gb = L.fp4 ? gu_rows * (N / 64) * 36 : gu_e + gu_rows * (N / 32) * 2;
-        const size_t db = L.fp4 ? (size_t) N * (FF_C / 64) * 36 : dn_e + (size_t) N * (FF_C / 32) * 2;
+        const bool nat = L.gu_kind < 2;   // p36: a native layer stages the pack's own bytes: gate_up a 74 / 82 B superblock per 256 values, down a 34 / 18 B pair per 64 values
+        const size_t gb = nat ? gu_rows * (size_t) (N / 256) * (L.gu_kind ? IQ_IQ2S_BS : IQ_XS_BS)
+                      : L.fp4 ? gu_rows * (N / 64) * 36 : gu_e + gu_rows * (N / 32) * 2;
+        const size_t db = nat ? (size_t) N * (FF_C / 64) * (L.dn_kind ? IQ_Q2_BS : 2 * IQ_MX_BS)
+                      : L.fp4 ? (size_t) N * (FF_C / 64) * 36 : dn_e + (size_t) N * (FF_C / 32) * 2;
         std::vector<char> inv(NE, 0);
         std::vector<int> ram;
         for (int e = 0; e < NE; ++e)
@@ -2616,7 +2646,10 @@ struct Engine {
         auto gemm = [&](int t0, int t1, bool down, const uint8_t* const* ET) {
             if (t1 <= t0) return;
             const dim3 grid(down ? N / F4M : (unsigned) (gu_rows / F4M), t1 - t0);
-            if (L.fp4) {
+            if (nat) {   // p36: the pack's own experts off the same tile list and (staged) base tables
+                if (down) iq_gemm5(K, L, true, P.tiles + t0, t1 - t0, ET, P.HH, FF_C, P.EY, N);
+                else iq_gemm5(K, L, false, P.tiles + t0, t1 - t0, ET, P.Xg, N, P.GU, (int) gu_rows);
+            } else if (L.fp4) {
                 if (down) k_fp4_gemm5<<<grid, 256, 0, K.st>>>(nullptr, 0, N, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET);
                 else k_fp4_gemm5<<<grid, 256, 0, K.st>>>(nullptr, 0, (int) gu_rows, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET);
             } else {
