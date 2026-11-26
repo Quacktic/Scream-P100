@@ -92,7 +92,7 @@ T_IMGPH = next(i for i, t in SPECIAL.items() if t == "<|unused_200054|>")
 
 LOCK = threading.Lock()
 STATE = {"busy": False, "n_prompt": 0, "n_decoded": 0, "n_ctx": A.ctx, "t_start": 0.0, "requests": 0, "tokens_out": 0, "part": "",
-         "t_note": 0.0}
+         "t_note": 0.0, "n_prefilled": [0, 0]}
 # /metrics' counters since the start, summed from every finished request's timings (llama-server's names): prompt tokens read
 # (not the ones from the conversation cache: checkpoints, parked conversations), their seconds, the cached ones, the written
 # tokens' seconds, drafted and accepted draft tokens. STATE's tokens_out is llamacpp:tokens_predicted_total
@@ -561,6 +561,8 @@ def reply(ids, mx, req, on_part=None, mode="c", gone=None):
                         t_gone = time.time()
                         if gone():
                             raise ConnectionResetError("the client left")
+                elif "pf" in msg:   # p-f: engine's live reading progress (tokens read, prompt total)
+                    STATE["n_prefilled"] = [int(x) for x in msg["pf"]]
                 elif "tokens" in msg:
                     final = msg
         finally:
@@ -658,6 +660,7 @@ class H(BaseHTTPRequestHandler):
             st = STATE
             return self._send(200, [{"id": 0, "id_task": st["requests"], "n_ctx": A.ctx, "is_processing": st["busy"],   # p42
                                      "n_prompt_tokens": st["n_prompt"],
+                                     "n_prefilled": st.get("n_prefilled", [0, 0]),
                                      "next_token": [{"n_decoded": st["n_decoded"], "has_next_token": st["busy"]}]}])
         if path == "/metrics":   # Prometheus' text format, llama-server's names
             with TOTALS_MUTEX:
@@ -710,7 +713,7 @@ class H(BaseHTTPRequestHandler):
             if not LOCK.acquire(timeout=3600):
                 return self._send(503, {"error": "busy"})
         try:
-            STATE.update(busy=True, n_prompt=len(ids), n_decoded=0, t_start=time.time(), part="", t_note=time.time())
+            STATE.update(busy=True, n_prompt=len(ids), n_decoded=0, n_prefilled=[0, 0], t_start=time.time(), part="", t_note=time.time())
             STATE["requests"] += 1
             calls, on_part = [], None
             if stream:

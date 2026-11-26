@@ -141,6 +141,8 @@ struct Xch {
     volatile unsigned* flag[NC];
 };
 
+static std::function<void(int)> g_pf;   // p-f: prefill progress sink; set by --serve while a request reads
+
 struct Engine {
     GgufMin g;
     Card cards[NC];
@@ -2480,6 +2482,7 @@ struct Engine {
                 both([&](int c) { pf_card(c, T, p0, last); });
                 n_past += T;
                 processed.insert(processed.end(), ids + i, ids + i + T);
+                if (g_pf && n > 1) g_pf(n_past);
                 continue;
             }
             T = std::min(all_rows ? MAXT : feed_t, n - i);   // p23b: a draft window (verify, --logits-all) is ONE window of up to MAXT rows; feed_t is for reading short pieces only
@@ -2500,6 +2503,7 @@ struct Engine {
             both([&](int c) { forward_card(c, T, nparts, all_rows && last); });
             n_past += T;
             processed.insert(processed.end(), ids + i, ids + i + T);
+            if (g_pf && n > 1) g_pf(n_past);
         }
         return all_rows ? T : 1;
     }
@@ -3108,6 +3112,10 @@ static int serve(Engine& e, const std::string& path, int eos) {
                 return write(c, l.data(), l.size()) == (ssize_t) l.size();
             };
             const bool streaming = json_int(req, "stream", 0) != 0;
+            g_pf = streaming ? std::function<void(int)>([&](int done) {   // p-f: one progress line per read chunk
+                std::string pl = "{\"pf\": [" + std::to_string(done) + ", " + std::to_string(tok.size()) + "]}\n";
+                (void) !write(c, pl.data(), pl.size());
+            }) : std::function<void(int)>();
             if (json_int(req, "forget", 0)) {   // p21b (tests): no conversation on the cards or in RAM
                 e.reset();
                 while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
@@ -3122,6 +3130,7 @@ static int serve(Engine& e, const std::string& path, int eos) {
             for (long long x : json_ints(req, "ckpt")) hints.push_back((int) x);
             Gen g = generate(e, tok, max, stop, json_int(req, "noeos", 0) ? -1 : eos, (int) json_int(req, "lookup", 0),
                              (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints);   // noeos: a fixed length
+            g_pf = std::function<void(int)>();   // p-f: reading is over
             rep = "{\"tokens\": [";
             for (size_t i = 0; i < g.out.size(); ++i) rep += (i ? ", " : "") + std::to_string(g.out[i]);
             char hd[640];
