@@ -22,6 +22,12 @@ GTypeInfo gtype_info(uint32_t t) {
         case G_IQ4_NL: return {32, 18};
         case G_IQ3_XXS: return {256, 98};
         case G_NVFP4: return {64, 36};
+        // iq3 (2026-11-25): the block sizes of the GSQ-RCO IQ3_XS pack's types (ggml's GGML_QUANT_SIZES table)
+        case G_Q6_K: return {256, 210};
+        case G_IQ2_XS: return {256, 74};
+        case G_IQ2_S: return {256, 82};
+        case G_MXFP4: return {32, 17};
+        case G_Q2_0: return {64, 18};
     }
     throw std::runtime_error("gguf_min: tensor type " + std::to_string(t) + " is not known here");
 }

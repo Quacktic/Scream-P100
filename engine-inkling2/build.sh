@@ -13,11 +13,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 H=$(pwd); B=$H/build; mkdir -p "$B"
 HOST_CXX=${HOST_CXX:-g++}
+# iq3 (2026-11-28): ink2_1c also links ggml's CPU reference dequantizers, so a pack that keeps the experts in IQ2_XS /
+# IQ2_S / IQ3_XXS / IQ4_NL / MXFP4 / Q2_0 and the embeddings in Q6_K (the GSQ-RCO IQ3_XS file) loads: the card reads the
+# expert blocks itself, the loader turns the rest into the Q8_0 / F32 the card knows. GGML_DIR points at a llama.cpp CPU
+# build with libggml-base.so new enough for MXFP4 (the pinned 690b87d below is older than the pack).
+GGML_DIR=${GGML_DIR:-/data/llama.cpp-master/build-cpu}
 echo "== ink2_v1 (nvcc, host compiler $HOST_CXX)"
 (cd src && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_1c (one P100, nvcc, host compiler $HOST_CXX)"
 (cd src-1c && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=2048 -I../src -o "$B/ink2_1c" ink2_v1.cu \
-  ../src/gguf_min.cpp -lcublas)
+  ../src/gguf_min.cpp -lcublas -L"$GGML_DIR/bin" -Xlinker -rpath -Xlinker "$GGML_DIR/bin" -lggml-base)
 echo "== ink2_tpb (several conversations at once: slots and batches, nvcc, host compiler $HOST_CXX)"
 (cd src-tpb && nvcc -O2 -std=c++17 -arch=sm_60 -ccbin "$HOST_CXX" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)
 echo "== ink2_pp (several conversations at once: a pipeline over the two cards, nvcc, host compiler $HOST_CXX)"

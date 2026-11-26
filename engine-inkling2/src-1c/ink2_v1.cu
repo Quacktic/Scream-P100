@@ -11,6 +11,7 @@
 #include "ink2_pf.cuh"
 #include "ink2_dspark.cuh"
 #include "gguf_min.hpp"
+#include "ink2_iq.cuh"   // iq3: the pack's own expert blocks read straight on the card (IQ2_XS, IQ2_S, MXFP4, Q2_0); the constants come from ink2_kern.cuh above
 
 #include <cublas_v2.h>
 
@@ -22,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <climits>
 #include <csignal>
 #include <cstring>
@@ -39,6 +41,223 @@ static FILE* g_rtrace = nullptr;   // p31: INK2_RTRACE
 static std::string g_draft_vocab;   // p13: --draft-vocab FILE (int32 count + token ids), "" = the whole vocabulary
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+
+// iq3 (2026-11-25): the load-time adapter for a GGUF that keeps the experts and the embeddings in blocks the card cannot
+// read. The GSQ-RCO IQ3_XS pack carries ffn_gate_up_exps / ffn_down_exps as IQ2_XS, IQ3_XXS, IQ2_S, IQ4_NL, MXFP4 and
+// Q2_0, and the embeddings as Q6_K; the card reads NVFP4 experts and Q8_0 matrices. The float values come from ggml's
+// reference decoders (libggml-base, linked by build.sh; the prototypes are declared here so no llama.cpp header is
+// needed). The quantizer here is the offline converter /tmp/nv4.py byte for byte: per expert escale = amax / 2688, one
+// UE4M3 sub-scale per 16 values (the smallest byte that does not clip a 12), codes on {0,1,2,3,4,6,8,12} plus a sign
+// bit, and a block = 4 scale bytes then 32 code bytes. The card's ue4m3() and c_fp4[] decode those same bytes. Measured
+// over six layers of the pack: 0.5-1.3% rms re-encode error against the file's own values, where Q8_0 gives 0.36%.
+namespace iq3 {
+
+extern "C" {
+void dequantize_row_q8_0(const void*, float*, int64_t);
+void dequantize_row_q6_K(const void*, float*, int64_t);
+void dequantize_row_iq2_xs(const void*, float*, int64_t);
+void dequantize_row_iq3_xxs(const void*, float*, int64_t);
+void dequantize_row_iq2_s(const void*, float*, int64_t);
+void dequantize_row_iq4_nl(const void*, float*, int64_t);
+void dequantize_row_mxfp4(const void*, float*, int64_t);
+void dequantize_row_q2_0(const void*, float*, int64_t);
+void quantize_row_q8_0_ref(const float*, void*, int64_t);
+}
+
+typedef void (*Dq)(const void*, float*, int64_t);
+
+Dq dq_of(uint32_t t) {
+    switch (t) {
+        case G_Q8_0: return dequantize_row_q8_0;
+        case G_Q6_K: return dequantize_row_q6_K;
+        case G_IQ2_XS: return dequantize_row_iq2_xs;
+        case G_IQ3_XXS: return dequantize_row_iq3_xxs;
+        case G_IQ2_S: return dequantize_row_iq2_s;
+        case G_IQ4_NL: return dequantize_row_iq4_nl;
+        case G_MXFP4: return dequantize_row_mxfp4;
+        case G_Q2_0: return dequantize_row_q2_0;
+        default: return nullptr;
+    }
+}
+
+size_t nvals(const GTensor& t) { return (size_t) t.ne[0] * (size_t) t.ne[1] * (size_t) t.ne[2] * (size_t) t.ne[3]; }
+
+// n whole blocks of type t at src, as floats. A NaN out of a reserved code becomes 0.0 and is counted.
+size_t dequant(const uint8_t* src, uint32_t t, size_t n, float* dst) {
+    if (t == G_F32) {
+        std::memcpy(dst, src, n * 4);
+        return 0;
+    }
+    const Dq fn = dq_of(t);
+    if (!fn) throw std::runtime_error("iq3: no ggml decoder for tensor type " + std::to_string(t));
+    fn(src, dst, (int64_t) n);
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!(dst[i] == dst[i])) {
+            dst[i] = 0.0f;
+            ++bad;
+        }
+    return bad;
+}
+
+const float* e4m3_tab() {   // ue4m3(byte) for the positive bytes 0..126, ascending: the card's ue4m3() on the host
+    static std::array<float, 127> v;
+    static bool init = false;
+    if (!init) {
+        for (int b = 0; b < 127; ++b) {
+            const int e = (b >> 3) & 0xF, m = b & 7;
+            v[b] = (e == 0 ? ldexpf((float) m, -9) : ldexpf(1.0f + m / 8.0f, e - 7)) * 0.5f;
+        }
+        init = true;
+    }
+    return v.data();
+}
+
+// n values of one expert (a whole number of 64-value blocks) as the card's NVFP4 bytes: 4 UE4M3 sub-scale bytes then
+// 32 code bytes a block, the low nibble the lower half of the sub-block's values 0..7 (the converter's order)
+void fp4_enc(const float* w, size_t n, float es, uint8_t* out) {
+    static const float grid[8] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f};
+    const float* tab = e4m3_tab();
+    for (size_t b = 0; b < n / 64; ++b) {
+        const float* v64 = w + b * 64;
+        uint8_t* blk = out + b * 36;
+        for (int s = 0; s < 4; ++s) {
+            const float* v = v64 + s * 16;
+            float amax = 0.0f;
+            for (int j = 0; j < 16; ++j) amax = std::max(amax, fabsf(v[j]));
+            int idx = (int) (std::lower_bound(tab, tab + 127, amax / (12.0f * es)) - tab);
+            if (idx > 126) idx = 126;
+            const float d = tab[idx] * es;
+            blk[s] = (uint8_t) idx;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t nib[2] = {0, 0};
+                for (int h = 0; h < 2; ++h) {
+                    const float q = d > 0.0f ? v[k + 8 * h] / d : 0.0f;
+                    const float mag = fabsf(q);
+                    int best = 0;
+                    float be = fabsf(mag - grid[0]);
+                    for (int c = 1; c < 8; ++c) {
+                        const float e = fabsf(mag - grid[c]);
+                        if (e < be) {
+                            be = e;
+                            best = c;
+                        }
+                    }
+                    nib[h] = (uint8_t) (best | ((q < 0.0f && best != 0) ? 8 : 0));
+                }
+                blk[4 + s * 8 + k] = (uint8_t) (nib[0] | (nib[1] << 4));
+            }
+        }
+    }
+}
+
+// a view of a tensor in the type a reader wants, its bytes in `buf` when they differ
+struct Norm {
+    GTensor t;
+    std::vector<uint8_t> buf;
+};
+
+// nullptr when s already has the type want, else the view (want = G_F32 or G_Q8_0)
+const GTensor* conv(const GTensor& s, uint32_t want, Norm& n) {
+    if (s.type == want) return nullptr;
+    const size_t n_ = nvals(s);
+    n.t = s;
+    if (want == G_F32) {
+        n.buf.resize(n_ * 4);
+        dequant(s.data, s.type, n_, (float*) n.buf.data());
+    } else if (want == G_Q8_0) {
+        const GTypeInfo ti = gtype_info(s.type);
+        n.buf.resize(n_ / 32 * 34);
+        std::vector<float> w(1u << 20);   // 1 Mi values, a whole number of every block size here
+        for (size_t i = 0; i < n_; i += w.size()) {
+            const size_t m = std::min(w.size(), n_ - i);
+            dequant(s.data + i / (size_t) ti.block * (size_t) ti.bytes, s.type, m, w.data());
+            quantize_row_q8_0_ref(w.data(), n.buf.data() + i / 32 * 34, (int64_t) m);
+        }
+    } else {
+        throw std::runtime_error(s.name + ": iq3 cannot convert type " + std::to_string(s.type) + " to " + std::to_string(want));
+    }
+    n.t.type = want;
+    n.t.data = n.buf.data();
+    n.t.nbytes = n.buf.size();
+    return &n.t;
+}
+
+// one layer's two expert tensors as NVFP4, plus the per-expert f32 scales the file does not carry: six threads over the
+// 256 experts, one progress line a layer (the whole model is 24.5 B values, 2-3 minutes on the tower's six cores)
+struct Conv {
+    GTensor gu, dn;   // views on bg / bd with type NVFP4
+    std::vector<uint8_t> bg, bd;
+    std::vector<float> scg, scd;
+    size_t nbad = 0;
+
+    void one(const GTensor& s, int e, uint8_t* dst, float* es, std::vector<float>& w) {
+        const GTypeInfo ti = gtype_info(s.type);
+        const size_t per = (size_t) s.ne[0] * (size_t) s.ne[1];   // one expert's values (ne2 = the experts)
+        const uint8_t* src = s.data + (per / (size_t) ti.block) * (size_t) ti.bytes * (size_t) e;
+        w.resize(per);
+        nbad += dequant(src, s.type, per, w.data());
+        float amax = 0.0f;
+        for (size_t i = 0; i < per; ++i) amax = std::max(amax, fabsf(w[i]));
+        const float sc = amax > 0.0f ? amax / 2688.0f : 1.0f;   // the escale the offline converter wrote into .scale
+        *es = sc;
+        fp4_enc(w.data(), per, sc, dst + (per / 64) * 36 * (size_t) e);
+    }
+
+    void run(const GTensor& g0, const GTensor& d0, int layer) {
+        const double t0 = now_s();
+        const size_t pg = (size_t) g0.ne[0] * (size_t) g0.ne[1], pd = (size_t) d0.ne[0] * (size_t) d0.ne[1];
+        bg.assign((size_t) NE * (pg / 64) * 36, 0);
+        bd.assign((size_t) NE * (pd / 64) * 36, 0);
+        scg.assign(NE, 1.0f);
+        scd.assign(NE, 1.0f);
+        std::atomic<int> next {0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 6; ++t)
+            th.emplace_back([&] {
+                std::vector<float> w;
+                for (;;) {
+                    const int j = next.fetch_add(1);
+                    if (j >= 2 * NE) break;
+                    if (j < NE)
+                        one(g0, j, bg.data(), scg.data() + j, w);
+                    else
+                        one(d0, j - NE, bd.data(), scd.data() + (j - NE), w);
+                }
+            });
+        for (auto& x : th) x.join();
+        gu = g0;
+        gu.type = G_NVFP4;
+        gu.data = bg.data();
+        gu.nbytes = bg.size();
+        dn = d0;
+        dn.type = G_NVFP4;
+        dn.data = bd.data();
+        dn.nbytes = bd.size();
+        const char* dpath = getenv("INK2_IQ3_DUMP");   // iq3: the probe wants a path; INK2_IQ3_DUMP=1 means "dump and
+        if (layer == 0 && dpath && dpath[0] != '1') {   // go on" (the load-time dumps), so the probe stays opt-in
+            FILE* fp = std::fopen(dpath, "wb");
+            if (fp) {
+                std::fwrite(scg.data(), 4, 1, fp);
+                std::fwrite(scd.data(), 4, 1, fp);
+                std::fwrite(bg.data(), 1, (pg / 64) * 36, fp);
+                std::fwrite(bd.data(), 1, (pd / 64) * 36, fp);
+                std::fclose(fp);
+            }
+            std::fprintf(stderr, "ink2_v1: iq3: layer 0 expert 0 dumped to %s, stopping\n", dpath);
+            std::fflush(stderr);
+            _Exit(0);
+        }
+        const double dt = now_s() - t0;
+        std::fprintf(stderr, "ink2_v1: iq3 layer %d: %.2f B expert values (%s + %s) re-quantized to NVFP4 in %.1f s, %.0f M values/s%s\n",
+                     layer, (double) (pg + pd) * NE / 1e9, std::to_string(pg).c_str(), std::to_string(pd).c_str(), dt,
+                     (double) (pg + pd) * NE / 1e6 / dt, nbad ? (", " + std::to_string(nbad) + " reserved codes read as 0").c_str() : "");
+        std::fflush(stderr);
+    }
+};
+
+}   // namespace iq3
+
 struct LW {   // one card's part of a physical layer
     bool full = false;
     int nrq = 0;
@@ -48,6 +267,7 @@ struct LW {   // one card's part of a physical layer
     const float* rel_bias_pad = nullptr;   // p3: [EXT + 1][NREL], the last row 0 (the reading path's R.B table)
     const float *q_clip, *rel_clip, *rel_bias, *k_conv, *v_conv, *a_pconv, *f_pconv, *ffn_norm, *gate_inp, *probs_b;
     bool fp4 = false;
+    int gu_kind = 2, dn_kind = 2;   // iq3: 0 = the file's iq2_xs / mxfp4 blocks, 1 = iq2_s / q2_0, 2 = NVFP4 (which FFN kernel reads the layer)
     const uint8_t *gu = nullptr, *dn = nullptr;   // NVFP4 rows, or Q8S values
     const __half *gu_d = nullptr, *dn_d = nullptr;
     const float *gu_s = nullptr, *dn_s = nullptr;
@@ -148,6 +368,8 @@ struct Engine {
     Card cards[NC];
     Xch X;
     const GTensor* tok = nullptr;
+    iq3::Norm tokn;   // iq3: token_embd as Q8_0 when the file keeps it in another block (the IQ3_XS pack: Q6_K). The lookup
+                      // below reads tok->data row by row; tokn.buf outlives the run, so the view stays valid.
     int ctx;
     bool stare = getenv("INK2_STARE") != nullptr;   // p4a: v1's writing kernels
     bool kv8 = false;   // p18: the full layers' KV in int8 (INK2_KV8=1/0; by itself when ctx > 262144)
@@ -248,9 +470,10 @@ struct Engine {
     void* alloc(Card& K, size_t bytes) {
         void* p = nullptr;
         CK(cudaSetDevice(K.dev));
-        CK(cudaMalloc(&p, bytes));
-        K.vram += bytes;
-        vtag[K.c][vt[K.c]] += bytes;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            std::fprintf(stderr, "allocfail %llu MiB after %llu MiB tag %s\n", (unsigned long long)(bytes >> 20), (unsigned long long)(K.vram >> 20), vt[K.c].c_str()); throw std::runtime_error("oom");
+        }
+        if (getenv("INK2_ALLOC_LOG")) { FILE* ff = fopen("/tmp/alloc_v1.txt", "a"); fprintf(ff, "%s %llu %llu\n", vt[K.c].c_str(), (unsigned long long)(bytes >> 10), (unsigned long long)(K.vram >> 10)); fclose(ff); } vtag[K.c][vt[K.c]] += bytes;K.vram += bytes;
         return p;
     }
     float* dev(Card& K, size_t floats) {
@@ -260,8 +483,20 @@ struct Engine {
     }
     GgufMin* dsg = nullptr;   // p6: the drafter's file (--mtp)
     bool ds_on = false;
-    const float* f32(Card& K, const std::string& name, size_t off = 0, size_t n = 0, GgufMin* gg = nullptr) {
+    // iq3: the main file's tensors the card cannot read (Q6_K matrices, iq norms) re-encoded once at load; the map keeps
+    // the Q8_0 / f32 views alive for the whole run. tget() is what f32(), q8(), q8_pick() and q8cat() look tensors up by.
+    std::map<std::string, iq3::Norm> iq_conv;
+    const GTensor& tget(const std::string& name, uint32_t want, GgufMin* gg = nullptr) {
         const GTensor& t = (gg ? *gg : g).t(name);
+        if (t.type == want || gg) return t;
+        auto it = iq_conv.find(name);
+        if (it != iq_conv.end()) return it->second.t;
+        iq3::Norm& n = iq_conv[name];
+        const GTensor* v = iq3::conv(t, want, n);   // throws when the type cannot be made into `want`
+        return v ? *v : t;
+    }
+    const float* f32(Card& K, const std::string& name, size_t off = 0, size_t n = 0, GgufMin* gg = nullptr) {
+        const GTensor& t = tget(name, G_F32, gg);   // iq3: a norm kept in another block arrives as f32
         if (t.type != G_F32) throw std::runtime_error(name + " is not F32");
         const size_t bytes = n ? n * 4 : t.nbytes;
         void* p = alloc(K, bytes);
@@ -270,7 +505,7 @@ struct Engine {
     }
     // rows [r0, r1) and columns [c0, c1) of a Q8_0 matrix (rows = ne1 * ne2, cols = ne0) into Q8S
     Mat q8(Card& K, const std::string& name, int r0 = 0, int r1 = -1, int c0 = 0, int c1 = -1, GgufMin* gg = nullptr) {
-        const GTensor& t = (gg ? *gg : g).t(name);
+        const GTensor& t = tget(name, G_Q8_0, gg);   // iq3: the Q6_K matrices of the IQ3_XS pack arrive as Q8_0
         if (t.type != G_Q8_0) throw std::runtime_error(name + " is not Q8_0");
         const int rows = (int) (t.ne[1] * t.ne[2] * t.ne[3]), cols = (int) t.ne[0];
         if (r1 < 0) r1 = rows;
@@ -301,7 +536,7 @@ struct Engine {
     }
     // p13: the given rows of a Q8_0 matrix as one Q8S matrix
     Mat q8_pick(Card& K, const std::string& name, const std::vector<int>& pick) {
-        const GTensor& t = g.t(name);
+        const GTensor& t = tget(name, G_Q8_0);   // iq3: output.weight is Q6_K in the IQ3_XS pack
         if (t.type != G_Q8_0) throw std::runtime_error(name + " is not Q8_0");
         Mat m;
         m.type = G_Q8_0;
@@ -328,21 +563,28 @@ struct Engine {
     }
     // p4a: several row ranges of Q8_0 matrices with the same columns as one Q8S matrix (rows one after another)
     Mat q8cat(Card& K, const std::vector<std::tuple<std::string, int, int>>& parts, std::vector<Mat>& views) {
+        std::vector<iq3::Norm> ns(parts.size());          // iq3: the parts the file did not keep as Q8_0
+        std::vector<const GTensor*> tv(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const GTensor& s = g.t(std::get<0>(parts[i]));
+            const GTensor* v = iq3::conv(s, G_Q8_0, ns[i]);
+            tv[i] = v ? v : &s;
+        }
         int rows = 0, cols = -1;
-        for (auto& [name, r0, r1] : parts) {
-            const GTensor& t = g.t(name);
-            if (t.type != G_Q8_0) throw std::runtime_error(name + " is not Q8_0");
-            if (cols >= 0 && cols != (int) t.ne[0]) throw std::runtime_error(name + ": columns differ");
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const GTensor& t = *tv[i];
+            if (cols >= 0 && cols != (int) t.ne[0]) throw std::runtime_error(std::get<0>(parts[i]) + ": columns differ");
             cols = (int) t.ne[0];
-            rows += r1 - r0;
+            rows += std::get<2>(parts[i]) - std::get<1>(parts[i]);
         }
         const int nb = cols / 32;
         std::vector<int8_t> qv((size_t) rows * cols);
         std::vector<uint16_t> dv((size_t) rows * nb);
         int o = 0;
         std::vector<int> starts;
-        for (auto& [name, r0, r1] : parts) {
-            const GTensor& t = g.t(name);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const int r0 = std::get<1>(parts[i]), r1 = std::get<2>(parts[i]);
+            const GTensor& t = *tv[i];
             const size_t rb = t.row_bytes();
             starts.push_back(o);
             for (int r = r0; r < r1; ++r, ++o) {
@@ -436,10 +678,29 @@ struct Engine {
             }
         return G;
     }
-    size_t expert_bytes(int p) {   // gate_up + down of one expert of layer p, as experts() lays them out
+    bool native_layer(int p) {   // iq3: the layer keeps its experts in blocks the card reads itself (no re-encode, no planar)
+        if (getenv("INK2_NO_IQ")) return false;   // iq3: with INK2_NO_IQ everything is re-encoded, the sizes must follow
         const GTensor& gu = g.t("blk." + std::to_string(p) + ".ffn_gate_up_exps.weight");
-        if (gu.type == G_NVFP4 || q8fp4) return (size_t) 2 * FF_C * (N / 64) * 36 + (size_t) N * (FF_C / 64) * 36;
-        return (size_t) 2 * FF_C * N + (size_t) 2 * FF_C * (N / 32) * 2 + (size_t) N * FF_C + (size_t) N * (FF_C / 32) * 2;
+        const GTensor& dn = g.t("blk." + std::to_string(p) + ".ffn_down_exps.weight");
+        return (gu.type == G_IQ2_XS || gu.type == G_IQ2_S) && (dn.type == G_MXFP4 || dn.type == G_Q2_0);
+    }
+    bool any_native() {   // iq3: one native layer is enough: the reading-path gate and ilv are global, the pack is judged as a whole
+        for (int p = 0; p < NPHYS; ++p) if (native_layer(p)) return true;
+        return false;
+    }
+    size_t expert_bytes(int p) { size_t r = 0;   // gate_up + down of one expert of layer p, as experts() lays them out
+        if (getenv("INK2_IQ_DBG")) { const GTensor& ug = g.t("blk." + std::to_string(p) + ".ffn_gate_up_exps.weight"); const GTensor& dg = g.t("blk." + std::to_string(p) + ".ffn_down_exps.weight"); std::fprintf(stderr, "ebdbg p%d gu=%d dn=%d nat=%d NOIQ=%d\n", p, (int) ug.type, (int) dg.type, (int) native_layer(p), (int) (getenv("INK2_NO_IQ") != nullptr)); }
+        const GTensor& gu = g.t("blk." + std::to_string(p) + ".ffn_gate_up_exps.weight");
+        if (native_layer(p))   // iq3: the pack's own blocks: 74/82 B a 256-value gate_up superblock, 34 a 64-value mxfp4 position, 18 a q2_0 one
+            r = (size_t) 2 * FF_C * (N / 256) * (gu.type == G_IQ2_XS ? IQ_XS_BS : IQ_IQ2S_BS)
+                             + (size_t) N * (FF_C / 64) * (g.t("blk." + std::to_string(p) + ".ffn_down_exps.weight").type == G_MXFP4 ? 2 * IQ_MX_BS : IQ_Q2_BS);
+        // iq3: whatever is neither native nor plain Q8_0 arrives in the tier as NVFP4 bytes: directly, requantized from
+        // Q8_0 (p35), or re-encoded by iq3::Conv (IQ3_XXS, IQ4_NL and friends of the GSQ-RCO pack). The size has to
+        // follow what experts() laid out, or the expert cache (c.eb) reads past the pool.
+        if (gu.type == G_Q8_0 && !q8fp4) r = (size_t) 2 * FF_C * N + (size_t) 2 * FF_C * (N / 32) * 2 + (size_t) N * FF_C + (size_t) N * (FF_C / 32) * 2;
+        if (r == 0) r = (size_t) 2 * FF_C * (N / 64) * 36 + (size_t) N * (FF_C / 64) * 36;
+    if (getenv("INK2_IQ_DBG")) std::fprintf(stderr, "ebsz p%d ret=%zu\n", p, r);
+    return r;
     }
     void experts(Card& K, LW& L, int p, const std::vector<char>& res) {
         const std::string b = "blk." + std::to_string(p) + ".";
@@ -448,16 +709,41 @@ struct Engine {
         const int c = K.c;
         std::vector<uint8_t> hg, hd;   // all experts, one after another
         size_t gb = 0, db = 0;         // one expert's gate_up / down bytes
-        if (gu.type == G_NVFP4) {
+        const GTensor& gug = gu;   // iq3: the names the loading below uses; cv replaces them for a pack the card cannot read itself
+        const GTensor& dng = dn;
+        const int nat_lo = getenv("INK2_NAT_LO") ? atoi(getenv("INK2_NAT_LO")) : 0,   // iq3: which layers may go native
+              nat_hi = getenv("INK2_NAT_HI") ? atoi(getenv("INK2_NAT_HI")) : 23;      // (diagnostic: bisect the formats)
+        const bool nat = !getenv("INK2_NO_IQ") &&   // iq3: INK2_NO_IQ=1 re-encodes everything to NVFP4 instead, the
+                                       // // old load-time path, kept as the fallback and as the A/B reference
+                       p >= nat_lo && p <= nat_hi &&
+                       (gug.type == G_IQ2_XS || gug.type == G_IQ2_S) && (dng.type == G_MXFP4 || dng.type == G_Q2_0);
+        iq3::Conv cv;   // iq3: IQ3_XXS, IQ4_NL and friends still go through the load-time re-encode to NVFP4
+        if (!nat && gug.type != G_NVFP4 && gug.type != G_Q8_0) cv.run(gug, dng, p);
+        if (getenv("INK2_IQ3_DUMP") && p == 0 && !cv.bg.empty()) {   // iq3: layer 0's converted expert bytes + scales
+            FILE* f = std::fopen("/tmp/iqdump_cv0.bin", "wb");
+            std::fwrite(cv.bg.data(), 1, cv.bg.size(), f);
+            std::fwrite(cv.bd.data(), 1, cv.bd.size(), f);
+            std::fclose(f);
+            FILE* h = std::fopen("/tmp/iqdump_cvs0.txt", "w");
+            for (int e = 0; e < 4; ++e) std::fprintf(h, "%g %g\n", cv.scg[e], cv.scd[e]);
+            std::fclose(h);
+        }
+        const GTensor& gu2 = !cv.bg.empty() ? cv.gu : gug;
+        const GTensor& dn2 = !cv.bg.empty() ? cv.dn : dng;
+        L.gu_kind = gu2.type == G_IQ2_XS ? 0 : gu2.type == G_IQ2_S ? 1 : 2;
+        L.dn_kind = dn2.type == G_MXFP4 ? 0 : dn2.type == G_Q2_0 ? 1 : 2;
+        if (nat && p == 0)
+            std::fprintf(stderr, "ink2_v1: iq3: the file's experts are read on the card as they are (gu kind %d, dn kind %d)\n", L.gu_kind, L.dn_kind);
+        if (gu2.type == G_NVFP4) {
             L.fp4 = true;
-            const size_t rbg = gu.row_bytes(), rbd = dn.row_bytes(), cb = (size_t) (FF_C / 64) * 36;
+            const size_t rbg = gu2.row_bytes(), rbd = dn2.row_bytes(), cb = (size_t) (FF_C / 64) * 36;
             std::vector<uint8_t> ig((size_t) NE * 2 * FF_C * rbg), id((size_t) NE * N * cb);
             for (int e = 0; e < NE; ++e) {
                 for (int h = 0; h < 2; ++h)
-                    std::memcpy(&ig[((size_t) e * 2 * FF_C + h * FF_C) * rbg], gu.data + ((size_t) e * 2 * FF + h * FF + c * FF_C) * rbg,
+                    std::memcpy(&ig[((size_t) e * 2 * FF_C + h * FF_C) * rbg], gu2.data + ((size_t) e * 2 * FF + h * FF + c * FF_C) * rbg,
                                 (size_t) FF_C * rbg);
                 for (int r = 0; r < N; ++r)
-                    std::memcpy(&id[((size_t) e * N + r) * cb], dn.data + ((size_t) e * N + r) * rbd + (size_t) c * cb, cb);
+                    std::memcpy(&id[((size_t) e * N + r) * cb], dn2.data + ((size_t) e * N + r) * rbd + (size_t) c * cb, cb);
             }
             hg.resize(ig.size());
             fp4_to_planar(ig.data(), hg.data(), (size_t) 2 * FF_C, N / 64, NE);
@@ -465,11 +751,48 @@ struct Engine {
             fp4_to_planar(id.data(), hd.data(), (size_t) N, FF_C / 64, NE);
             gb = hg.size() / NE;
             db = hd.size() / NE;
-            L.gu_s = f32(K, b + "ffn_gate_up_exps.scale");
-            L.dn_s = f32(K, b + "ffn_down_exps.scale");
-        } else if (gu.type == G_Q8_0 && q8fp4) {   // p35 (lossy): requantized to NVFP4, then as an NVFP4 layer
+            // iq3: a re-encoded (kind 2) layer carries the scales cv computed; the file has no .scale tensor for it. The pool
+            // stays planar even in a native pack: those layers still run k_fp4_rows7 / k_fp4_rows6 on the planar rows.
+            float* a = (float*) alloc(K, NE * 4);
+            float* bsc = (float*) alloc(K, NE * 4);
+            if (!cv.scg.empty()) {
+                CK(cudaMemcpy(a, cv.scg.data(), NE * 4, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(bsc, cv.scd.data(), NE * 4, cudaMemcpyHostToDevice));
+            } else {
+                const GTensor& sg = g.t(b + "ffn_gate_up_exps.scale"),& sd = g.t(b + "ffn_down_exps.scale");
+                CK(cudaMemcpy(a, sg.data, NE * 4, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(bsc, sd.data, NE * 4, cudaMemcpyHostToDevice));
+            }
+            L.gu_s = a;
+            L.dn_s = bsc;
+        } else if (nat) {   // iq3: the rows are already the shape k_*_rows3 want: no planar pass, no per-expert scale (the blocks carry their own)
             L.fp4 = true;
-            const size_t rbg = gu.row_bytes(), rbd = dn.row_bytes();
+            const size_t rbg = gu2.row_bytes(), rbd = dn2.row_bytes();
+            // a card's column slice of a down row in the format's own bytes: 2 x 17 for mxfp4 (two 32-value blocks a 64-value
+            // position), 18 for q2_0; gate_up rows move whole (this card takes every row, the file's rows are the kernel's rows)
+            const size_t cb = (size_t) (FF_C / 64) * (L.dn_kind == 0 ? 2 * IQ_MX_BS : IQ_Q2_BS);
+            std::vector<uint8_t> ig((size_t) NE * 2 * FF_C * rbg), id((size_t) NE * N * cb);
+            for (int e = 0; e < NE; ++e) {
+                for (int h = 0; h < 2; ++h)
+                    std::memcpy(&ig[((size_t) e * 2 * FF_C + h * FF_C) * rbg], gu2.data + ((size_t) e * 2 * FF + h * FF + c * FF_C) * rbg,
+                                (size_t) FF_C * rbg);
+                for (int r = 0; r < N; ++r)
+                    std::memcpy(&id[((size_t) e * N + r) * cb], dn2.data + ((size_t) e * N + r) * rbd + (size_t) c * cb, cb);
+            }
+            hg.swap(ig);   // the interleaved kernels (k_iq2xs_rows3 and friends) read the file's layout straight
+            hd.swap(id);
+            gb = hg.size() / NE;
+            db = hd.size() / NE;
+            float* a = (float*) alloc(K, NE * 4);   // the escale is 1.0: the scale of every block sits inside the block
+            float* bsc = (float*) alloc(K, NE * 4);
+            std::vector<float> one(NE, 1.0f);
+            CK(cudaMemcpy(a, one.data(), NE * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(bsc, one.data(), NE * 4, cudaMemcpyHostToDevice));
+            L.gu_s = a;
+            L.dn_s = bsc;
+        } else if (gu2.type == G_Q8_0 && q8fp4) {   // p35 (lossy): requantized to NVFP4, then as an NVFP4 layer
+            L.fp4 = true;
+            const size_t rbg = gu2.row_bytes(), rbd = dn2.row_bytes();
             const size_t cg = (size_t) 2 * FF_C * (N / 64) * 36, cd = (size_t) N * (FF_C / 64) * 36;
             std::vector<uint8_t> ig((size_t) NE * cg), id((size_t) NE * cd);
             std::vector<float> sg(NE), sd(NE);
@@ -491,9 +814,9 @@ struct Engine {
                     for (int e; (e = next.fetch_add(1)) < NE;) {
                         for (int h = 0; h < 2; ++h)
                             for (int r = 0; r < FF_C; ++r)
-                                deq(gu.data + ((size_t) e * 2 * FF + h * FF + c * FF_C + r) * rbg, N, &w[((size_t) h * FF_C + r) * N]);
+                                deq(gu2.data + ((size_t) e * 2 * FF + h * FF + c * FF_C + r) * rbg, N, &w[((size_t) h * FF_C + r) * N]);
                         sg[e] = to_nvfp4(w.data(), (size_t) 2 * FF_C, N, &ig[(size_t) e * cg]);
-                        for (int r = 0; r < N; ++r) deq(dn.data + ((size_t) e * N + r) * rbd + (size_t) (c * FF_C / 32) * 34, FF_C, &w[(size_t) r * FF_C]);
+                        for (int r = 0; r < N; ++r) deq(dn2.data + ((size_t) e * N + r) * rbd + (size_t) (c * FF_C / 32) * 34, FF_C, &w[(size_t) r * FF_C]);
                         sd[e] = to_nvfp4(w.data(), (size_t) N, FF_C, &id[(size_t) e * cd]);
                     }
                 });
@@ -510,9 +833,9 @@ struct Engine {
             CK(cudaMemcpy(bsc, sd.data(), NE * 4, cudaMemcpyHostToDevice));
             L.gu_s = a;
             L.dn_s = bsc;
-        } else if (gu.type == G_Q8_0) {
+        } else if (gu2.type == G_Q8_0) {
             L.fp4 = false;
-            const size_t rbg = gu.row_bytes(), rbd = dn.row_bytes();
+            const size_t rbg = gu2.row_bytes(), rbd = dn2.row_bytes();
             const size_t gq = (size_t) 2 * FF_C * N, dq = (size_t) N * FF_C;
             gb = gq + (size_t) 2 * FF_C * (N / 32) * 2;
             db = dq + (size_t) N * (FF_C / 32) * 2;
@@ -523,7 +846,7 @@ struct Engine {
                 uint8_t* dg = qg + gq;
                 for (int h = 0; h < 2; ++h)
                     for (int r = 0; r < FF_C; ++r) {
-                        const uint8_t* src = gu.data + ((size_t) e * 2 * FF + h * FF + c * FF_C + r) * rbg;
+                        const uint8_t* src = gu2.data + ((size_t) e * 2 * FF + h * FF + c * FF_C + r) * rbg;
                         const size_t row = (size_t) h * FF_C + r;
                         for (int bb = 0; bb < N / 32; ++bb) {
                             std::memcpy(dg + (row * (N / 32) + bb) * 2, src + bb * 34, 2);
@@ -533,7 +856,7 @@ struct Engine {
                 uint8_t* qd = &hd[(size_t) e * db];
                 uint8_t* dd = qd + dq;
                 for (int r = 0; r < N; ++r) {
-                    const uint8_t* src = dn.data + ((size_t) e * N + r) * rbd + (size_t) (c * FF_C / 32) * 34;
+                    const uint8_t* src = dn2.data + ((size_t) e * N + r) * rbd + (size_t) (c * FF_C / 32) * 34;
                     for (int bb = 0; bb < FF_C / 32; ++bb) {
                         std::memcpy(dd + ((size_t) r * (FF_C / 32) + bb) * 2, src + bb * 34, 2);
                         std::memcpy(qd + (size_t) r * FF_C + bb * 32, src + bb * 34 + 2, 32);
@@ -541,7 +864,7 @@ struct Engine {
                 }
             }
         } else {
-            throw std::runtime_error(b + "ffn_gate_up_exps: type " + std::to_string(gu.type));
+            throw std::runtime_error(b + "ffn_gate_up_exps: type " + std::to_string(gu2.type));
         }
         int nres = 0;
         for (int e = 0; e < NE; ++e) nres += res[e] != 0;
@@ -576,8 +899,30 @@ struct Engine {
         void* t2 = alloc(K, NE * sizeof(void*));
         CK(cudaMemcpy(t1, tg.data(), NE * sizeof(void*), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(t2, td.data(), NE * sizeof(void*), cudaMemcpyHostToDevice));
+        if (getenv("INK2_IQ0_DUMP")) {   // iq3: every layer's tier table: dense grid? sizes? kinds?
+            int bad = 0;
+            if (nres == NE)   // all resident: entry e must sit exactly e*eb past entry 0, dn gb past gu
+                for (int e = 1; e < NE; ++e)
+                    if ((size_t) (tg[e] - tg[0]) != (size_t) e * eb || (size_t) (td[e] - tg[e]) != gb) {
+                        if (bad < 3) std::fprintf(stderr, "iq0dump BAD L%d e%d gu off 0x%zx want 0x%zx\n", p, e,
+                                                     (size_t) (tg[e] - tg[0]), (size_t) e * eb);
+                        ++bad;
+                    }
+            std::fprintf(stderr, "iq0dump L%d kind %d %d gb=%zu db=%zu eb=%zu nres=%d bad=%d gu0=%p\n",
+                         p, L.gu_kind, L.dn_kind, gb, db, eb, nres, bad, (void*) tg[0]);
+            if (p == 0) {
+                std::vector<uint8_t> dg(296), dd(72);
+                CK(cudaMemcpy(dg.data(), tg[0], 296, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(dd.data(), td[0], 72, cudaMemcpyDeviceToHost));
+                FILE* fp = std::fopen("/tmp/iq0_gu.bin", "wb"); std::fwrite(dg.data(), 1, 296, fp); std::fclose(fp);
+                fp = std::fopen("/tmp/iq0_dn.bin", "wb"); std::fwrite(dd.data(), 1, 72, fp); std::fclose(fp);
+            }
+        }
         L.gu_t = (const uint8_t* const*) t1;
         L.dn_t = (const uint8_t* const*) t2;
+        if (getenv("INK2_IQ_DBG") && nres < NE)   // iq3: where the RAM experts of this layer live, and in how many bytes
+            std::fprintf(stderr, "iq3dbg blk%d c%d: gb=%zu db=%zu nres=%d hblk=%p..%p\n", p, K.c, gb, db, nres, (void*) hblk,
+                         (void*) (hblk + (size_t) (NE - nres) * eb));
         L.nres = nres;
         L.res = res;   // p31
         L.h_gu = tg;
@@ -599,6 +944,7 @@ struct Engine {
         budget -= cache;
         const long long scratch = std::min(budget, (getenv("INK2_1C_SCRATCH_MB") ? atoll(getenv("INK2_1C_SCRATCH_MB")) : 256LL) << 20);   // p34
         budget -= scratch;
+        
         std::vector<std::vector<double>> wt(NPHYS, std::vector<double>(NE, 1.0));   // p32: the plan's weights (1 without)
         std::vector<std::vector<char>> res(NPHYS, std::vector<char>(NE, 0)), seen(NPHYS, std::vector<char>(NE, 0));
         std::vector<std::pair<int, int>> order;
@@ -649,6 +995,9 @@ struct Engine {
             ECache& c = L.ec;
             c.eb = expert_bytes(lp);
             c.gb = (size_t) (L.h_dn[0] - L.h_gu[0]);
+            if (getenv("INK2_IQ_DBG"))   // iq3: the cache's view of the layer against the layout experts() built
+                std::fprintf(stderr, "iq3dbg cache c%d L%d: c.eb=%zu c.gb=%zu nres=%d scratch=%lld\n", K.c, lp, c.eb, c.gb,
+                             L.nres, (long long) scratch);
             c.S = mwt > 0 ? std::min(NE - L.nres, (int) ((double) cache * mw[lp] / mwt / (double) c.eb)) : 0;
             slots += " " + std::to_string(c.S);
             if (L.nres == NE) continue;   // p34: a layer with RAM experts gets the assign kernel even with no slot (the scratch)
@@ -893,8 +1242,14 @@ struct Engine {
         situ_lb = (float) g.f(a + "activation.situ_linear_beta");
         wscale = (float) g.f(a + "expert_weights_scale");
         softcap = (float) g.f(a + "final_logit_softcapping");
-        tok = &g.t("token_embd.weight");
-        if (tok->type != G_Q8_0) throw std::runtime_error("token_embd is not Q8_0");
+        const GTensor& toks = g.t("token_embd.weight");
+        const GTensor* tv = iq3::conv(toks, G_Q8_0, tokn);   // iq3: the Q6_K embedding of the IQ3_XS pack arrives as the Q8_0 the lookup reads
+        tok = tv ? tv : &toks;
+        if (getenv("INK2_IQ3_DUMP") && tv) {   // iq3: write the re-encoded embedding out, for a byte diff against the
+            FILE* f = std::fopen("/tmp/iqdump_embd.bin", "wb");   // NVFP4 pack, whose embd came from the same converter
+            std::fwrite(tv->data, 1, (size_t) tv->ne[0] * tv->ne[1] / 32 * 32, f);
+            std::fclose(f);
+        }
         int ndev = 0;
         CK(cudaGetDeviceCount(&ndev));
         if (ndev < NC) throw std::runtime_error("needs two cards");
@@ -916,6 +1271,13 @@ struct Engine {
         if (pfc + SWA - 1 > RING) throw std::runtime_error("INK2_PF_CHUNK: a chunk and its window (RING - SWA + 1) do not fit the ring");   // p31
         if (getenv("INK2_PF_MIN")) pf_min = std::max(1, atoi(getenv("INK2_PF_MIN")));
         if (getenv("INK2_PF_OFF")) pf_min = 1 << 30;
+        if (!getenv("INK2_NO_IQ") && any_native()) {   // iq3: k_fp4_gemm5 has no iq variant yet, so the chunked reading gate stays shut for a native pack:
+            pf_min = 1 << 30; // prompts run in windows (80-110 tok/s). INK2_IQ_PF=1 opens it anyway, at the risk of the old engine's garbage answers.
+            if (getenv("INK2_IQ_PF")) pf_min = getenv("INK2_PF_MIN") ? std::max(1, atoi(getenv("INK2_PF_MIN"))) : 31;
+            ilv = true;       // iq3: the native layers then dispatch to k_*_rows3, the kernels that read the file's layout; kind 2 layers stay on rows7 / rows6
+            std::fprintf(stderr, "ink2_v1: iq3: native expert blocks: the chunked reading path is %s (prompts run in windows)\n",
+                         pf_min < (1 << 30) ? "OPEN (INK2_IQ_PF=1, answers unproven)" : "shut");
+        }
         if (!ilv && (pf_deq || stare || rows2 || getenv("INK2_ROWS3")))
             throw std::runtime_error("INK2_PF_DEQ / INK2_STARE / INK2_ROWS2 / INK2_ROWS3 read interleaved experts: add INK2_FP4_ILV=1");
         CK(cudaHostAlloc((void**) &h_x0, (size_t) std::max(MAXT, pfc) * N * 4, cudaHostAllocPortable));
@@ -1385,6 +1747,16 @@ struct Engine {
                                               ip % BLK == 0 ? K.B[K.nb++] : nullptr);
         } else {
         xch(K, K.ab, T_N);
+        if (getenv("INK2_GUDUMP")) {   // iq3: raw attention output before the post-conv
+            static int aseenv[NPHYS] = {0};
+            if (aseenv[p] < 1) {
+                ++aseenv[p];
+                float v4[4];
+                CK(cudaMemcpyAsync(v4, K.ab, 16, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaStreamSynchronize(K.st));
+                std::fprintf(stderr, "abdump L%d ab=%.5f %.5f %.5f\n", p, v4[0], v4[1], v4[2]);
+            }
+        }
         if (K.keep_hist)
             CK(cudaMemcpyAsync(K.hist + (size_t) slot * HISTS + (size_t) 2 * MAXT * KVC, K.ab, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, K.st));
         k_conv<<<(N + 127) / 128, 128, 0, K.st>>>(K.ab, N, K.sa[slot], L.a_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), K.A, T);
@@ -1397,12 +1769,33 @@ struct Engine {
         }
         // MoE
         mix(K, states(K, K.cur), L.ffn_rq, 1, K.F, T);
+        if (getenv("INK2_GUDUMP")) {   // iq3: state after attention+conv, before the MoE mix
+            static int cseen[NPHYS] = {0};
+            if (cseen[p] < 1) {
+                ++cseen[p];
+                float v4[4];
+                CK(cudaMemcpyAsync(v4, K.cur, 16, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaStreamSynchronize(K.st));
+                std::fprintf(stderr, "curdump L%d cur=%.5f %.5f %.5f\n", p, v4[0], v4[1], v4[2]);
+            }
+        }
         const float* f = K.F;
         if (loop) {
             control(K, L, 3, K.F, K.MS + (size_t) 3 * T_N, K.F2, T);
             f = K.F2;
         }
         rms(K, f, L.ffn_norm, K.FN, T, eps);
+        if (getenv("INK2_GUDUMP")) {   // iq3: pack-independent state probe at the layer entrance
+            static int fseen[NPHYS] = {0};
+            if (fseen[p] < 1) {
+                ++fseen[p];
+                float v4[4], w4[4];
+                CK(cudaMemcpyAsync(v4, f, 16, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaMemcpyAsync(w4, K.tok_norm, 16, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaStreamSynchronize(K.st));
+                std::fprintf(stderr, "fndump L%d f=%.5f %.5f %.5f tokn=%.5f %.5f eps=%.6g\n", p, v4[0], v4[1], v4[2], w4[0], w4[1], eps);
+            }
+        }
         const bool f2r = (f2 & 8) && fz;   // p22: the router's rows and the routing in one launch
         if (f2r) k_route2<<<NE, 256, 0, K.st>>>(L.gate_inp, K.FN, K.lg, T, L.probs_b, wscale, K.topi, K.topw, K.jobs);
         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
@@ -1417,6 +1810,18 @@ struct Engine {
         const int nj = T * TOPK;
         if (L.ec.nfill) {   // p32: picked RAM experts into the layer's cache (the tables then point there; p34: or the scratch)
             k_cache_assign<<<1, 32, 0, K.st>>>(L.ec, K.topi, nj, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
+            if (getenv("INK2_IQ_DBG")) {   // iq3: what the assign kernel handed the fill kernel, one line a fill
+                int nf = 0;
+                CK(cudaMemcpyAsync(&nf, L.ec.nfill, 4, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaStreamSynchronize(K.st));
+                if (nf > 0) {
+                    std::vector<int> fl(2 * (nf > 8 ? 8 : nf));
+                    CK(cudaMemcpy(fl.data(), L.ec.fill, fl.size() * 4, cudaMemcpyDeviceToHost));
+                    for (int i = 0; i < (int) fl.size(); i += 2)
+                        std::fprintf(stderr, "iq3dbg fill L%d: e=%d d=%d src=%p\n", p, fl[i], fl[i + 1],
+                                     (void*) (L.h_gu[fl[i]]));
+                }
+            }
             k_cache_fill<<<dim3(32, nj), 256, 0, K.st>>>(L.ec);
         }
         if (g_rtrace) {   // p31: the writing path's routing, a line a slot: slot T e e e ...
@@ -1439,19 +1844,51 @@ struct Engine {
             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
             k_fp4_mt<9, 1, 128><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.mjobs,
                                                                   K.nmjobs, K.EY, N);
-        } else if (L.fp4 && !ilv) {   // p4d: planar experts, gate_up by rows of 4 lanes, down by 288-block tiles
+        } else if (L.fp4 && (!ilv || L.gu_kind == 2)) {   // p4d: planar experts, gate_up by rows of 4 lanes, down by 288-block tiles; iq3: also the re-encoded layers of a native pack
             k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
                                                                             L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
             constexpr int DNB = FF_C / 64, DNR = 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one)
             k_fp4_rows6<DNB, DNR><<<dim3(N / (4 * DNR), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
                                                                           K.EY, N, perm, L.dn_t);
-        } else if (L.fp4 && !stare && !rows2) {   // p4b: contiguous tiles of 288 blocks a warp (INK2_FP4_ILV)
-            k_fp4_rows3<36, 8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
-                                                                       K.jobs, K.GU, 2 * FF_C);
+        } else if (L.fp4 && !stare && !rows2) {   // p4b: contiguous tiles of 288 blocks a warp (INK2_FP4_ILV); iq3: or the pack's own iq blocks
+            if (L.gu_kind == 0)   // iq3: IQ2_XS gate_up, 74 bytes a 256-value superblock
+                k_iq2xs_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
+            else if (L.gu_kind == 1)   // iq3: IQ2_S gate_up, 82 bytes a superblock
+                k_iq2s_rows3<8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu_t, 2 * FF_C, K.FN, N, 0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
+            else
+                k_fp4_rows3<36, 8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
+                                                                           K.jobs, K.GU, 2 * FF_C);
             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
-            k_fp4_rows3<9, 32><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY,
-                                                                 N);
+            if (getenv("INK2_GUDUMP")) {   // iq3: is the forward's own data sane? one look a layer, first calls only
+                static int seen[NPHYS] = {0};
+                if (seen[p] < 2) {
+                    ++seen[p];
+                    float gu4[4], hh4[4], fn4[4], ey4[4], f4[4], nrm4[4];
+                    EJob j2[2];
+                    CK(cudaMemcpyAsync(gu4, K.GU, 16, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaMemcpyAsync(hh4, K.HH, 16, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaMemcpyAsync(fn4, K.FN, 16, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaMemcpyAsync(f4, f, 16, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaMemcpyAsync(nrm4, L.ffn_norm, 16, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaMemcpyAsync(j2, K.jobs, 2 * sizeof(EJob), cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaStreamSynchronize(K.st));
+                    std::fprintf(stderr, "gudump L%d p%d T=%d kind %d%d job{t%d e%d} f=%.5f %.5f nrm=%.5f %.5f fn=%.4f %.4f gu=%.4f %.4f hh=%.4f %.4f\n",
+                                 p, seen[p], T, L.gu_kind, L.dn_kind, j2[0].t, j2[0].e, f4[0], f4[1], nrm4[0], nrm4[1], fn4[0], fn4[1], gu4[0], gu4[1], hh4[0], hh4[1]);   // nrm read on the host side is done in the same copy below
+                    CK(cudaMemcpyAsync(ey4, K.EY, 16, cudaMemcpyDeviceToHost, K.st));
+                    CK(cudaStreamSynchronize(K.st));
+                    if (0) std::fprintf(stderr, "gudump pass%d ey=%.4f %.4f (dn out row0)\n", seen[p], ey4[0], ey4[1]);
+                }
+            }
+            if (L.dn_kind == 0)   // iq3: MXFP4 down, 17 bytes a 32-value block, so 34 a 64-value position
+                k_mxfp4_rows3<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                                                        K.EY, N);
+            else if (L.dn_kind == 1)   // iq3: Q2_0 down, 18 bytes a 64-value block
+                k_q2_0_rows3<288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn_t, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                                                       K.EY, N);
+            else
+                k_fp4_rows3<FF_C / 64, 288 / (FF_C / 64)><<<dim3(N / (4 * (288 / (FF_C / 64))), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N,
+                                                                                                            K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY, N);
         } else if (L.fp4 && !stare) {
             k_fp4_rows2<<<dim3(2 * FF_C / 8, nj), 256, N * 4, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, N, K.FN, N, 0, L.gu_s,
                                                                     K.jobs, K.GU, 2 * FF_C);
@@ -2462,10 +2899,28 @@ struct Engine {
             const float d = __half2float(__half(hr));
             for (int j = 0; j < 32; ++j) h_x0[(size_t) t * N + b * 32 + j] = d * (float) (int8_t) blk[2 + j];
         }
+        if (getenv("INK2_EMBDUMP")) {   // iq3: compare dequantized rows between the two trees, id by id
+            static int done = 0;
+            if (done < 4) {
+                ++done;
+                std::fprintf(stderr, "emdump id%d t%d x0=%.5f %.5f %.5f d0=%.6f\n", id, t,
+                             h_x0[(size_t) t * N], h_x0[(size_t) t * N + 1], h_x0[(size_t) t * N + 2],
+                             (float) (int8_t) row[2]);
+            }
+        }
         return false;
     }
     // feeds tokens (windows of MAXT); returns the logits rows of the last window (all its rows when all_rows)
     int feed(const int* ids, int n, bool all_rows) {
+        if (getenv("INK2_IDDUMP")) {
+            static int done = 0;
+            if (done < 5) {
+                ++done;
+                std::fprintf(stderr, "iddump n=%d ids:", n);
+                for (int q = 0; q < n && q < 40; ++q) std::fprintf(stderr, " %d", ids[q]);
+                std::fprintf(stderr, "\n");
+            }
+        }
         int T = 0;
         for (int i = 0; i < n; i += T) {
             if (!all_rows && n - i >= pf_min) {   // p3: the reading path, chunks of up to pfc

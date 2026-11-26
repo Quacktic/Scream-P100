@@ -11,7 +11,10 @@
 namespace ink2 {
 
 enum GType : uint32_t {
-    G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q8_0 = 8, G_IQ3_XXS = 18, G_IQ4_NL = 20, G_BF16 = 30, G_I32 = 26, G_NVFP4 = 40,
+    G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q8_0 = 8, G_Q6_K = 14, G_IQ2_XS = 17, G_IQ3_XXS = 18, G_IQ4_NL = 20, G_IQ2_S = 22,
+    G_BF16 = 30, G_I32 = 26, G_MXFP4 = 39, G_NVFP4 = 40, G_Q2_0 = 42,
+    // iq3 (2026-11-25): Q6_K, IQ2_XS, IQ2_S, MXFP4 and Q2_0 joined the list for the GSQ-RCO IQ3_XS pack. The reader only
+    // needs their block sizes to index the file; ink2_v1.cu's iq3 namespace turns their values into the types the card reads.
 };
 struct GTypeInfo { int block, bytes; };
 GTypeInfo gtype_info(uint32_t t);   // throws on a type this reader does not know
