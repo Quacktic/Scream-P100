@@ -21,7 +21,14 @@ while a single chat stays bit for bit `ink2_v1`; `INK2_MULTI=pp`, a pipeline wit
 on every load** (24 Nov, p38-p41, [below](#two-cards-on-the-one-card-sources-the-exchange-by-numa-node-p38-p41-24-nov)): the
 reading exchange's page-locked buffers now sit on the NUMA node of the card that writes them (946 → 980 tok/s on 4k prompts,
 828 → 851 on 30k; before, it depended on where the loading thread ran), and writing with drafts after a 30k prompt is 1.7 %
-faster; the same bits.
+faster; the same bits. **Writing 15 % faster** (26 Nov, p47-p57,
+[below](#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov)): each card now picks the next token
+itself instead of sending 0.4 MB of logits a row to the host, and several smaller waits are gone: on 56 prompts at 512k 79.9 →
+91.6 tok/s with drafts and 62.6 → 72.4 without, up to 22 % faster at a depth of 240k tokens, edits 139 → 171 tok/s; the same
+bits, reading as before. **And reading 5 % faster, writing at depth up to 16 %** (26 Nov, p59, p61 and Keoian's PR #15,
+[below](#attention-at-depth-and-two-reading-chunks-at-once-p59-p61-pr-15-26-nov)): two reading chunks at once (1,031 tok/s at
+4k, was 981), the attention's parts joined by more blocks and a draft window's rows in one block (240k: 33.2 → 38.4 tok/s with
+drafts); the same bits.
 
 Thinking Machines' **Inkling 2 Mini** (26.4B MoE: 24 layers, layers 6-17 run three times for 48 passes, 128 experts of which 8
 per token, a 1,024-token window on most layers, one full-attention layer in six, NVFP4 experts) on the same two P100s as
@@ -44,23 +51,32 @@ Same two P100 16 GB, temperature 0, everything exact (f32 sums, only their order
 | Context | 32k measured | **262,144** (KV f16) or **524,288** (KV int8 past 32k), 15.2 GiB a card with the drafter |
 | Pictures | mmproj (on a card) | mmproj on the CPU, ~20 s for a 1600×900 picture (920 rows), then read at ~640 tok/s |
 
+(The writing rows are from 21-23 Nov. Since 26 Nov, p47-p57, writing is ~15 % faster with the same output: 72.4 tok/s
+without drafts and 91.6 with them on 56 prompts at 512k, see [below](#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov).)
+
 On the **test set of our Flash-Next builds** (the same prompts, through the OpenAI API, `INK2` with its defaults), against
-Scream P100's Flash-Next UD-Q4_K_XL on the same machine (22 Nov, at the context each option runs with):
+Scream P100's Flash-Next UD-Q4_K_XL on the same machine (ink2 on 26 Nov with p47-p57 at 185 W a card, Flash-Next on 22 Nov,
+at the context each option runs with):
 
 | Test | **ink2, 256k (exact)** | **ink2, 512k** | Flash-Next Q4_K_XL, exact | Flash-Next Q4_K_XL, fast (lossy) |
 |---|---|---|---|---|
-| Fresh writing (12 prompts, thinking low) | 67.3 | 67.2 | 59.3 | 68.9 |
-| Edits, Python / Markdown ¹ | 75.3 / 114.3 | 75.3 / 114.4 | 100.9 / 92.2 | 124.3 / 125.6 |
-| Koda's 26 edit tasks (tool calls, hidden tests) | **97.4** tok/s, 24/26 right | — | — | — |
-| Reading 37.6k / writing after it | **790** / 53.2 | **790** / 56.7 | 802 / 61.8 | 987 / 51.3 |
+| Fresh writing (12 prompts, thinking low) | **81.4** | **81.4** | 59.3 | 68.9 |
+| Edits, Python / Markdown ¹ | **170.6 / 167.6** | **170.5 / 167.5** | 100.9 / 92.2 | 124.3 / 125.6 |
+| Koda's 26 edit tasks (tool calls, hidden tests; 22 Nov) | **97.4** tok/s, 24/26 right | — | — | — |
+| Reading 37.6k / writing after it | **796** / 66.1 | **797** / 64.7 | 802 / 61.8 | 987 / 51.3 |
 
-¹ Inkling thinks before it answers even at effort 0, and both of these prompts are 1,600 tokens of reasoning (in the Python
-one the file has no variable of the name it is asked to rename), so they time its reasoning, not copying, and follow the
-text: with p19's reading path the sums of the prompt come out in another order, the greedy reasoning takes another turn,
+(22 Nov, before p47-p57 and before the server's low reasoning effort: 67.3 / 75.3 / 114.3 / 790 / 53.2 at 256k. The build of
+24 Nov gives 71.4 / 139.1 / 136.8 / 793 / 58.3 in the same run as the 256k column, see
+[below](#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov).)
+
+¹ Inkling thinks before it answers even at effort 0, and both of these prompts are 1,600 / 1,396 tokens of reasoning (in the
+Python one the file has no variable of the name it is asked to rename), so they time its reasoning, not copying, and follow
+the text: with p19's reading path the sums of the prompt come out in another order, the greedy reasoning takes another turn,
 and the two numbers went from 115.5 / 127.8 to 75.3 / 114.3, while the same build with every p19 switch off gives the old
-numbers exactly (`INK2_PF_QSF=64 INK2_SHARE=0 INK2_GEMM5=0 INK2_XSPLIT=1`: 115.2 / 127.4). On Koda's 26 edit tasks the
-speed is the same before and after (97.3 / 97.4 tok/s). Writing after the long read differs between 256k and 512k for the
-same reason (the int8 rows past 32k change the answer a little). Long reads are bound by f32 arithmetic: the P100 has no
+numbers exactly (`INK2_PF_QSF=64 INK2_SHARE=0 INK2_GEMM5=0 INK2_XSPLIT=1`: 115.2 / 127.4); with the low reasoning effort of 23
+Nov the reasoning is another text again. On Koda's 26 edit tasks the speed was the same before and after p19 (97.3 / 97.4
+tok/s). Writing after the long read differs between 256k and 512k for the same reason (the int8 rows past 32k change the
+answer a little). Long reads are bound by f32 arithmetic: the P100 has no
 tensor cores, and Flash-Next's fast numbers use f16 there.
 
 **Long context:** a word hidden in the first line of a **239,114-token** prompt was found at 256k (read in 876 s, 273 tok/s on
@@ -125,7 +141,9 @@ NVFP4 experts with a scale per expert, the last four layers Q8_0, the rest Q8_0 
 [`dspark-Inkling-2-Mini-Q8_0.gguf`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), the model's own MTP drafter, and
 Xylolabs's `mmproj-Inkling-2-Mini-BF16.gguf` (same repository as the model), its vision projector. The
 model is Thinking Machines' [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini); its license applies to
-the weights.
+the weights. Both GGUFs were renamed on Hugging Face on 22-23 Nov (the same bytes): the model is `Inkling-2-Mini-NVFP4-Lite.gguf`
+there now and the drafter `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (today's `dspark-Inkling-2-Mini-Q8_0.gguf` is another file, which
+this engine was not checked with). `setup.sh` downloads them by those names and keeps the first names in DATA.
 
 The server (`serve/ink2_server.py`) answers `/v1/chat/completions` (streamed or not; the thinking part as
 `reasoning_content`), `/v1/models`, `/health`, `/props`, `/slots`, `/tokenize` and `/apply-template`, so llama-server
@@ -136,6 +154,280 @@ coding agent's write / bash tools worked on our machine. **Pictures**: `image_ur
 local path; checked with one picture a message). Limits: **greedy only** (no sampler yet), one request at a time (the [test builds for several chats](#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov) take more). A follow-up turn of a
 conversation reads only the new part, and so does a prompt that parts from the conversation earlier or comes back after
 another one ([checkpoints and parked conversations](#conversations-keep-their-place-p21-p23)).
+
+## One P100: 27 % faster writing, the same bits (26 Nov evening)
+
+`build/ink2_1c` is now built from `src/`, the two-card engine's sources with `-DINK2_NC=1 -DINK2_RING=2048` (they kept every
+one-card path), so today's exact patches (p38-p41, p47-p57, p59, p61) are in the [one-card build](#one-p100-ink2_1c-23-nov)
+too; PR #15's two reading chunks switch themselves off on one card. On top of them, and on in `run.sh` with `INK2_CARDS=1`:
+
+- **p63, cache slots also in the reading path's buffers** (`INK2_1C_SHARE=1`; 0 = the old cache). With one card the reading
+  path keeps 877 MiB (a chunk's rows, the experts' inputs and outputs, the attention's pieces, the staging of RAM experts)
+  that the writing path never touches. 0.79 GiB of slots of the experts' size are cut out of them and given to the layers by
+  the cache's own weights, after each layer's slots in the cache's block. Before a prompt is read, only those slots are emptied
+  (their experts' tables point to RAM again); the cache's own slots keep their experts. On our writing traces the bytes over
+  PCIe a token went from 51.6 to 25.0 MB.
+- **No p34 scratch** (`INK2_1C_SCRATCH_MB=0`; the engine's default stays 256): with the bigger cache a pick seldom finds no free
+  slot; such an expert is then read over PCIe straight from RAM (the same sums), and the 256 MiB go to the experts in VRAM.
+
+Speed on one card (185 W, `tools/bench.py` through the API at CTX 40960, no drafter, plan `data/plan_1c.txt`; each number is
+the mean of the same run on card 0 and on card 1 of our machine, run side by side, each under `numactl` on its own node):
+
+| | fresh writing | the edit | 34,701-token read / writing after it | RAM for experts |
+|---|---|---|---|---|
+| the build of 23 Nov (VRAM margin 400 MiB) | 38.9 | 54.7 | 380 / 31.0 | 5.24 GiB |
+| + today's two-card patches | 41.1 | 60.8 | 381 / 33.5 | 5.24 GiB |
+| + p63 | 47.0 | 72.8 | 380 / 38.2 | 5.24 GiB |
+| **+ margin 150 MiB, no scratch (`run.sh` now)** | **49.4** | **78.9** | 382 / **40.2** | **4.75 GiB** |
+| the same with `INK2_1C_CACHE_MB=3072` | 50.1 | 80.7 | 376 / 40.8 | 6.25 GiB |
+| (lossy) the same with `INK2_LOSSY=1`, 3072 | 54.6 | 95.1 | 391 / 45.1 | 4.35 GiB |
+
+The edit test here repeats the `serve/ink2_server.py` of a clone of 23 Nov, so compare its numbers only inside this table.
+Every written token and every step's logits are the same as the 23 Nov build's (`p38_ab.py`, with drafts: the kodachat prompt
+and 256 tokens, the first 30,000 tokens of a long text and 256 after them, all logits hashed), at a cache of 1536 and of 3072.
+With drafts (MTP 3 + n-grams 15) the 30k text writes 29.7 → 39.1 tok/s.
+
+Tried the same evening and left out:
+- the cache split by the layers' missed counts: on the writing traces, with the engine's real static set, worse than the
+  split by the plan's weights (81.6 against 74.2 MB a token);
+- the copy into the cache on a second stream beside gate_up of the experts already on the card (the same bits): 9 % slower;
+- a ring of 3072 rows (reading chunks of 2,048 tokens): reading 34.7k +16 % (430 tok/s), writing 2-5 % slower; a choice for
+  long prompts, not the default;
+- the drafter on one card: fresh writing +3-5 %, the edit 10-14 % slower, so it stays off;
+- binding the server to the other NUMA node or to none: no difference;
+- (lossy) the RAM experts as 2-bit copies (the cache's slots 44 % smaller): no faster, since the last 4 layers' Q8 experts
+  carry most misses, and the edit broke (78.8 → 50.8: the model no longer copied the file exactly) although the KL of short
+  prompts stayed small (en 1.6e-3, code 5.5e-6).
+
+[![Inkling 2 Mini on one P100, 26 Nov evening: writing 38.9 to 49.4 tok/s, edits 54.7 to 78.9, every token the same](inkling2-1c-p63.jpg)](#one-p100-27--faster-writing-the-same-bits-26-nov-evening)
+
+## Attention at depth and two reading chunks at once (p59, p61, PR #15, 26 Nov)
+
+[![Inkling 2 Mini, p59 + p61 + PR #15: reading 981 to 1,031 tok/s at 4k, writing at 240k 33.2 to 38.4 tok/s, the same output, 185 W a card](inkling2-kand9b.jpg)](#attention-at-depth-and-two-reading-chunks-at-once-p59-p61-pr-15-26-nov)
+
+`src/` (`build/ink2_v1`) now writes up to **16 % faster at a depth of 240k tokens** and reads **5 % faster** (over 1,000
+tok/s at 4k for the first time on our machine), again with **the same output**: every answer of the 56 prompts below, every
+read's tokens and logits, and every step's logits hashed with drafts at 512k are those of p47-p57 (and of p41). Three changes,
+each with a switch whose old value runs the old code:
+
+- **p59, the attention's parts joined by more blocks** (`INK2_COMB2=3`, from `INK2_COMB4_MIN` = 48 parts; `1` = p57's
+  kernel). After p57 one block of 128 threads a (row, head) still waited for each part's values one after the other: 137 µs
+  at 1,024 parts (64k) whether a window had 1, 2 or 4 rows, so the limit was the block, not the 6.4 MB it reads. For one or
+  two rows it is now 4 blocks of 32 threads a head (each block finds the same maximum and weights itself, a thread still one
+  dimension), the values 32 parts ahead in registers, and the head's rotation and gate in a small kernel after it; for 3 or
+  more rows one block with the values 16 parts ahead. The same sums in the same order. Alone (micro test, a card): 137 → 46
+  µs at 1,024 parts, 497 → 154 at 4,096.
+- **p61, a draft window's rows in one block** (`INK2_ATT_W=1`, full-attention layers from `INK2_ATT_W_MIN` = 64 parts, that
+  is 4k; `0` = one block a row). A window checks up to 4 drafted tokens at once, and on the full layers each of its rows read
+  the part's K and V rows itself: `k_attn_dec` took 410 / 672 / 1,194 µs at 64k for 1 / 2 / 4 rows. Now 2 or 4 rows share a
+  block and read them once (each row's dot products, softmax and sums the same code in the same order; the queries come from
+  shared memory): 2 rows 669 → 502 µs, 4 rows 1,195 → 865, and at 240k 5,031 → 3,332. Below 4k it was 0.3 % slower on a short
+  chat, hence the threshold. Single tokens are not touched.
+- **[PR #15](https://github.com/Megla123/Scream-P100/pull/15) by Keoian, two reading chunks at once**
+  ([above](#two-reading-chunks-at-once-ink2_pf_zip-25-26-nov-a-contribution-measured-on-two-other-machines)), **on by default
+  in this build** (`INK2_PF_ZIP=2`; `0` = one chunk at a time). On our machine, two x16 links at 185 W, it fits at 512k (its 252
+  MiB a card of the 292 to spare beside the experts, 15.25 GiB a card in use) and gives the same bits.
+
+Each change alone, at 512k, 185 W, two runs of each arm, every token and hash the same:
+
+| | before | after | |
+|---|---|---|---|
+| p59: writing at 64k, drafts / single tokens | 58.9 / 55.5 tok/s | 60.1 / 57.5 | +2.0 / +3.5 % |
+| p59: writing at 128k, drafts / single tokens | 56.4 / 44.9 | 57.7 / 47.7 | +2.4 / +6.2 % |
+| p61: writing with drafts at 64k / 128k | 60.2 / 57.8 | 62.2 / 63.1 | +3.4 / **+9.1 %** |
+| PR #15: reading 4k / 30k / 128k from token 0 | 981 / 863 / 545 | **1,031** / 895 / 557 | +5.1 / +3.7 / +2.2 % |
+
+All three against the build before (p47-p57), the whole check we run before a build goes into use (512k, 185 W):
+
+| | p47-p57 | **+ p59, p61, PR #15** |
+|---|---|---|
+| Writing with drafts / without, the 56 prompts of the section below (all answers the same) | 91.6 / 72.4 tok/s | 92.1 / 73.4 |
+| Writing at a depth of 0 / 16k / 64k / 128k / 240k tokens, with drafts | 84.9 / 69.9 / 76.7 / 46.0 / 33.2 | 85.2 / 70.8 / **81.2 / 50.8 / 38.4** (+5.9 / +10.4 / +15.7 % from 64k) |
+| &nbsp; the same without drafts | 72.3 / 67.6 / 54.9 / 44.4 / 33.3 | 73.4 / 69.1 / 57.6 / 47.7 / 36.8 |
+| Reading 4k / 30k / 128k from token 0 | 981 / 861 / 545 | **1,031** / 891 / 557 |
+| Reading at a depth of 64k / 128k / 240k | 718 / 547 / 366 | 739 / 558 / 371 |
+| `tools/bench.py` through the server: fresh / edit / 34.7k read / writing after it | 83.2 / 141.3 / 696 / 63.8 (the night before, 125 W: reading is slower there) | 84.6 / 155.4 / **824.5** / 68.0 |
+
+Checkpoints (`ckpt_test`), parked conversations (`park_test`), a picture, a chat app's conversation and `/metrics` passed as
+before. The micro tests and our step scripts are not in this branch; the numbers are from the engine through its socket.
+
+## Writing faster: the argmax on the cards and less waiting (p47-p57, 26 Nov)
+
+[![Inkling 2 Mini, patches p47-p57: writing 79.9 to 91.6 tok/s at 512k with the same output, 185 W a card](inkling2-patches-185w.jpg)](#writing-faster-the-argmax-on-the-cards-and-less-waiting-p47-p57-26-nov)
+
+`src/` (`build/ink2_v1`) writes **15 % faster** with drafts and without them, and up to 22 % faster deep into a long context,
+with **the same output as before**: on the 56 prompts below every answer is the same text, reads of 4k / 30k / 128k tokens
+give the same tokens and logits, and with every step's logits hashed (drafts on, 512k) the hashes are p41's. A build of this
+branch from a clean copy of `src/` gives the same outputs as the build we run (the binaries differ only in the name of a
+temporary file nvcc writes into them). The drafter is the same official DSpark drafter; nothing in it changed.
+
+Each change has a switch of its own, on by default; a switch at its old value runs the old code. They all give the same bits,
+so they choose speed only: `INK2_AMAX=0 INK2_G1WPB=8 INK2_MIX3=0 INK2_XLL=0 INK2_G1W=0 INK2_CKSPARE=0 INK2_COMB2=0` is the
+build of 24 Nov (p41) again.
+
+| | What it does | Switch (default; old) | Measured alone (125 W; 256k profile, 32k context unless said) |
+|---|---|---|---|
+| p47 | Each card finds the largest logit of its rows itself (the first of equals, as the host did) and sends back only the value and its index. Before, every row of a draft window copied its 0.4 MB of logits a card to the host, which searched 200k values. The logits still come back for `lhall` tests, the first token after a prompt and `--logits`. | `INK2_AMAX` (1; 0) | **+12.5 %** with drafts, +9.8 % with prompt lookup only |
+| p49 | The dense Q8 matrices of a single token in blocks of 2 warps instead of 8 (more, smaller blocks for 56 SMs; each row's sum the same code in the same order). | `INK2_G1WPB` (2; 8) | +0.1 % / +1.0 % |
+| p51 | The depth mixes of a few rows in two launches over 24 + 9 blocks instead of one block a row. | `INK2_MIX3` (1; 0) | +0.6 % / +1.5 % |
+| p52 | A single token's exchanges between the cards as 8-byte words, the value and a sequence number together (the idea of NCCL's LL protocol): the reader waits for the words themselves, so the writer needs no fence and no flag. Draft windows keep the flag. | `INK2_XLL` (1; 0) | +0.4 % / +2.3 % |
+| p53 | The dense Q8 matrices of a single token with 4 rows a warp and every part of a row's columns in the same warp, summed in the order of the old last block, without partial sums in global memory. | `INK2_G1W` (4; 0) | 0 / +0.65 % |
+| p55 | A new checkpoint needs a page-locked buffer of ~166 MiB a card. `cudaHostAlloc` made it before the first token until all of them existed (147 at 512k), so a new conversation waited 0.17 s for it; the spare buffer is now made between requests. | `INK2_CKSPARE` (1; 0) | a 59-token chat turn read in 0.25 s instead of 0.42; 6k-18k prompts 3-6.5 % sooner to the first token |
+| p57 | A full-attention layer splits its keys into parts of 64, and one block a head joined them one after the other: the largest of their maxima, then each part's weight and the two sums. The block now finds the maximum together and each part's weight once (the same `expf` of the same value) in shared memory; the sums run in the same order. | `INK2_COMB2` (1; 0) | at 64k +6.5 % without drafts, +4.0 % with them; short prompts the same |
+
+Also in the code, off by default: p43, a request field `"featdump": "/path"` that reads a prompt and writes the drafter's
+four input features of every row to a file (for training drafters; nothing changes without it), and p50, `INK2_G6`, 64-token
+expert tiles of 8 × 8 values a thread on the reading path (exact, but 3.5 % slower). After p47 the host no longer holds the
+cards up: a trace of writing single tokens shows both cards busy 94 % of the time, so what is left is the kernels' own time.
+
+Before and after on our machine, **185 W a card**, 26 Nov, the same runs one after the other in one window (p41 = the build of
+24 Nov, in use until the morning of 26 Nov). Through the engine's socket at production's 512k unless said:
+
+| | p41 | **p47-p57** |
+|---|---|---|
+| Writing with drafts (DSpark MTP 3 + prompt lookup 15), 56 prompts | 79.9 tok/s | **91.6** (+14.7 %) |
+| &nbsp; English questions / arithmetic / writing code / editing code / Slovenian (8 prompts each) | 81.1 / 78.6 / 82.5 / 93.8 / 79.9 | 93.0 / 89.9 / 94.8 / **109.0** / 91.6 |
+| Writing without drafts, the same 56 prompts | 62.6 | **72.4** (+15.6 %) |
+| Writing at a depth of 0 / 16k / 64k / 128k / 240k tokens, with drafts | 74.3 / 61.6 / 67.3 / 40.2 / 28.8 | **84.9 / 69.9 / 76.7 / 46.0 / 33.2** (+13.5 to +15.3 %) |
+| &nbsp; the same without drafts | 62.5 / 57.7 / 46.3 / 36.9 / 27.3 | **72.3 / 67.6 / 54.9 / 44.4 / 33.3** (+15.7 to +22.0 %) |
+| Reading 4k / 30k / 128k tokens from token 0 | 981.6 / 856.2 / 544.9 | 981.4 / 860.6 / 544.6 (the same) |
+| The test set of our Flash-Next builds through the server at 256k (`ab.py`): fresh writing / edits, Python / Markdown | 71.4 / 139.1 / 136.8 | **81.4 / 170.6 / 167.6** (+14 / +23 / +23 %) |
+| &nbsp; the same: reading a 37.6k prompt / writing after it | 792.6 / 58.3 | 796.3 / **66.1** |
+| The writing test's 14 requests at 256k (`pis_ab.py`): single tokens / with drafts | 62.3 / 84.3 | **72.2 / 97.2** (+15.9 / +15.4 %) |
+
+Where a test keeps the answers (the 56 prompts, the 14 requests, the reads) both builds gave the same tokens in every one.
+The 56 prompts are 8 of each kind: English questions, arithmetic, writing functions, editing code, two sets of prompts from
+our drafter's tests and Slovenian; greedy, at most 600 tokens. A depth is a prompt of code and documents of that length and one question, 256 tokens written; reading at depth was
+the same for both (924 / 718 / 546 / 366 tok/s at 16k / 64k / 128k / 240k). At 125 W the 56 prompts gave 79.0 → 90.0 with
+drafts: writing hardly depends on the power limit, reading does (4k / 30k / 128k at 857 / 740 / 467).
+
+## Two reading chunks at once (`INK2_PF_ZIP`, 25-26 Nov; a contribution, measured on two other machines)
+
+> ⚠️ Not from the machine the rest of this file is measured on, but from two others. **A:** 2 × Tesla P100 16 GB, card 0 on
+> PCIe 3.0 x16 and card 1 on a x4 link behind the chipset, an i7-7700 (4 cores), 48 GB of RAM, one NUMA node, CUDA 12.4 with
+> g++ 11, driver 580.159.03; everything below is from A unless it says B. **B** ([below](#a-second-machine-x8--x16-two-sockets)):
+> 2 × Tesla P100 at 150 W, card 0 on x8 (node 0) and card 1 on x16 (node 1), 2 × Xeon E5-2696 v3, 125 GB, CUDA 12.8 with
+> g++ 14. Not run on two x16 links or above 150 W. Off by default: without the switch `build/ink2_v1` is the build before.
+
+`INK2_PF_ZIP=2` reads two consecutive chunks (2,048 tokens each) at once. Each card still has one stream; the two chunks'
+steps take turns on it, and a step ends where an exchange between the cards starts. So a chunk's exchange (18.9 MB each way,
+96 a chunk) crosses PCIe while the other chunk computes, instead of both cards waiting for it. Here, with card 1 on a x4 link, that
+takes 0.36 s off the 2.82 s of a chunk at 16k.
+
+- **The same bits.** Each chunk's launches and cuBLAS calls are `pf_card`'s, with the same sizes and in the same order
+  (`layer_pf` in three parts: up to the attention's exchange, from its sum to the experts' exchange, from that sum to the
+  layer's end). The second chunk's layer k runs after the first chunk's layer k, which is what its cache rows and convolution
+  states need. The chunks are cut as before, so nothing depends on the switch but the time.
+- **VRAM: 252 MiB a card.** The second chunk has its own copies of what lives across an exchange: the hidden state and its
+  four depth-mix states, the loop's three saved states and its fourth message, the exchanged rows and the drafter's
+  features (14 × a chunk's rows). Everything else is scratch within a step, and the other card's part of either chunk's
+  exchange comes back into the one buffer there was, ordered right after the sum before it. The engine prints what was to
+  spare beside the experts (804 MiB at 256k, 292 at 512k here, so 40 are left at 512k). **When it does not fit, the switch turns itself off** and
+  says so, so no expert goes to RAM for it (checked before the buffers are taken and again after, since the driver rounds
+  allocations up).
+- **Its exchange buffers** (two of 18 MiB a card, page-locked) are placed by `INK2_NUMA` like p41's. On B (two nodes) they
+  landed where each setting says, and the three settings read within 0.4 % of each other.
+- The chunks of a read go in pairs from its start and an odd last one goes alone; a piece below 2,048 + `INK2_PF_MIN`
+  tokens is one chunk and reads as before.
+
+The engine alone (`--tokens`, the drafter loaded, 32 tokens written after the prompt), reading in tok/s. In every row the
+last row's logits and the written tokens with the switch are the same files as 1aa0abe's build gives (`cmp`), and so are
+this build's without the switch at 256k:
+
+| Prompt | without the switch | `INK2_PF_ZIP=2` | |
+|---|---|---|---|
+| 5,003 tokens, 256k | 749.5 (this build) | **838.6** | +12 % |
+| 16,384 tokens, 256k | 726.2 (this build), 729.5 (1aa0abe) | **832.9** | +15 % |
+| 36,000 tokens, 256k | 661.7 (this build) | **750.8** | +13 % |
+| 36,000 tokens, 512k | 655.8 (1aa0abe) | **744.2** | +13 % |
+| 60,000 tokens, 512k (int8 rows from 32,768 on) | 589.9 (1aa0abe) | **661.4** | +12 % |
+
+Writing after the prompts is the same (57.9 / 57.5 tok/s after 16k, 53.0 / 53.1 after 36k). (This table is from an
+earlier build of the branch, with 270 MiB a card: before the guard's second look, the two error cases left to the loop, and
+the one buffer for the other card's part. The battery and `bench.py` below are from the final build, where reading came
+out 1-2 % faster still.)
+
+**Every step's logits.** The engine's socket with `"lhall": 1`, drafts on (MTP 3, lookup 15), a fixed number of written
+tokens, every arm a freshly loaded engine. The requests: 16 prompts read from token 0 with lengths around a chunk's edges
+(31, 500, 2,047, 2,048, 2,078, 2,079, 2,100, 2,304, 4,095, 4,096, 4,097, 4,126, 4,127, 6,399, 8,192 and 10,000 tokens), a
+20k conversation with checkpoints, its next turn, a prompt that parts at one of its checkpoints, another conversation, the
+first one back from RAM, and a 36k prompt (a 60k one at 512k); with and without the switch also a 200k one. Compared: `lh`, `lh2`, the written tokens, the drafted /
+accepted counts and the checkpoint a request went back to.
+
+| Arm | the same as 1aa0abe's build | reads of 4k to 36k tokens, tok/s |
+|---|---|---|
+| this build, no switch | 21 of 21 | 691.5 (1aa0abe: 688.2) |
+| `INK2_PF_ZIP=2` | 23 of 23 | **780.7** |
+| `INK2_PF_ZIP=2` while six busy loops load the CPU (other timing) | 21 of 21 | 790.0 |
+| `INK2_PF_ZIP=3` (the four longest edges and the conversations) | 9 of 9 | 787.6 |
+| `INK2_PF_CHUNK=1024`, both builds | 9 of 9 | 643.8 → 698.2 |
+| `INK2_XSPLIT=2`, both builds | 9 of 9 | 661.7 → 771.1 |
+| 512k, both builds, with the 60k prompt | 10 of 10 | 630.9 → 719.2 |
+
+The 200,000-token prompt (256k): 355.7 → 380.5 tok/s, the same hashes.
+
+Writing in these arms is the same within 1 % (68.6 tok/s over 1aa0abe's requests). A prompt whose second chunk
+does not fit the context (`--ctx 4000`, 4,090 tokens) ends in "context full" in both builds, and the request after it gives
+the same `lh` and `lh2`.
+
+Through the server (the earlier build), the switch off and on, each arm the same requests on a freshly started server (so that every read
+starts from the same state in both arms). Text, reasoning and the drafter's counts (drafted / accepted) were the same in
+all nine:
+
+- A 19,961-token prompt, its next turn (20 tokens read), a 12,815-token prompt, a 12-token one, and two with a picture
+  (after 3k tokens of text, where its rows fall into the second chunk, and before 6k). Reading 684.9 → 790.6, 700.2 →
+  805.5, 714.9 → 823.4 (the picture after the text) and 701.4 → 767.3 tok/s.
+- Reads that start from a checkpoint: a chat with a 7.4k-token system message (11,965 tokens read), a new chat with the same
+  system message (back to its end, 6,796 read) and the first chat's next turn with a long message (11,245 read from 7,434).
+  Reading 699.6 → 794.9, 681.6 → 772.8 and 652.8 → 735.6 tok/s.
+- `tools/bench.py` (256k), this build without the switch → with it, each on a freshly started server: fresh 74.9 → 74.9,
+  edit 78.4 → 78.4, the 34,701-token read **639.6 → 733.6**, writing after it 65.4 → 65.3 tok/s (1aa0abe's build on the same
+  morning: 74.3, 78.6, 644.3, 64.6).
+
+While a 36.7k-token prompt is read with the switch on, card 1 (the x4 one) is busy 100 % of the time and card 0 94 %
+(`nvidia-smi`, 0.5 s samples; measured before the buffers' last trim, 324 MiB then): reading is bound by card 1's compute,
+no longer by the link.
+
+### A second machine: x8 + x16, two sockets
+
+B: 2 × Tesla P100 16 GB capped at 150 W (77-79 °C at most), card 0 on PCIe 3.0 x8 on node 0, card 1 on x16 on node 1, 2 ×
+Xeon E5-2696 v3 (36 cores), 125 GB, CUDA 12.8, g++ 14 (`HOST_CXX=g++-14`), driver 580.178.04. Both builds from clean clones
+with `build.sh` (1aa0abe and this branch), the files from `setup.sh` on a box that did not have them. One load an arm.
+
+- **Bits:** the same battery as above, against 1aa0abe's build: no switch 21 of 21, `INK2_PF_ZIP=2` 22 of 22 and again 21 of
+  21, `INK2_PF_ZIP=3` 9 of 9, `INK2_NUMA=0` and `=2` with the switch 9 of 9 each, 512k without the switch 21 of 21 and with it
+  22 of 22 (with a 60k prompt). Every hash the same.
+- **Reading, request by request:** with the switch 3.4-5.5 % faster than 1aa0abe at 256k (the 36k read 725.4 → 755.5 tok/s) and
+  3.5-8.0 % at 512k (the 60k read 634.6 → 662.4). Without the switch at 512k within 0.5 % of 1aa0abe; at 256k it read
+  1.6-2.5 % slower in the battery, but it ran second, on cards up to 5 °C warmer and 15-18 MHz slower than 1aa0abe's arm, and
+  through the server (below, each from cool cards) the two are the same.
+- **`tools/bench.py`** (256k, each on a freshly started server, cards at or below 60 °C):
+
+  | | 1aa0abe | this build, no switch | `INK2_PF_ZIP=2` |
+  |---|---|---|---|
+  | fresh | 81.6 | 81.5 | 81.6 |
+  | edit | 85.1 | 85.2 | 85.1 |
+  | the 34,701-token read | 709.5 | 711.3 | **753.0** (+6.1 %) |
+  | writing after it | 69.7 | 69.9 | 70.2 |
+
+- **Why less than on A:** while a 44k prompt is read without the switch, card 0 (x8) is busy 99 % of the time and card 1 (x16)
+  96 %, at 100 % in only 19 % of the samples: card 1 waits for the exchanges. With the switch both are busy 99 % (card 1 at
+  100 % in 98 % of the samples), 671.6 → 710.6 tok/s. The exchange was a shorter wait on x8 / x16 than on A's x4.
+- **VRAM:** 800 MiB to spare beside the experts at 256k, 288 at 512k (36 left with the switch); no expert in RAM in any arm.
+- **The exchange buffers by node:** `INK2_NUMA=1` put card 0's on node 0 and card 1's on node 1, `=0` both cards' on node 0,
+  `=2` each on the other card's node, as the engine's lines say; the reads: 801.5, 803.0 and 804.4 tok/s (short set).
+
+**Tried and left out** (same bits each, measured on an experimental build that is not in this branch):
+
+- `INK2_PF_ZIP=3` (it is in: three chunks at once, 504 MiB a card): 787.6 tok/s against 780.7 with two in the battery. Nothing left to hide with a third chunk, and at 512k it does not fit.
+- The experts by token slices, each slice's exchange under the next slice's experts: four equal slices 679.8 tok/s at 16k
+  against 717.4 (smaller tiles), two 715.0, slices of 85 / 10 / 5 % 735.5 (+2.5 %) and 668.8 against 664.7 at 36k.
+- The attention's out projection and its exchange a slice as soon as its query blocks are done: 718.5 at 16k (one block a
+  chunk there), 661.0 against 664.7 at 36k.
+
+**Not run:** two x16 links, and anything above 150 W on B (the gain should be smaller there than B's 4-8 %, by how B's x16 card
+waited; not measured); one card and `INK2_XSPLIT=1` (the switch says that it is off there); a second load of each arm on B;
+`src-1c/`, `src-tpb/` and `src-pp/` are untouched.
 
 ## Two cards on the one-card sources, the exchange by NUMA node (p38-p41, 24 Nov)
 
@@ -335,8 +627,12 @@ totals are lower. The gain from more conversations is the same:
 
 ## One P100 (`ink2_1c`, 23 Nov)
 
-The same engine for **one Tesla P100 16 GB** and as little RAM as it takes: `build/ink2_1c` (from `src-1c/`, built by
-`build.sh`), run with `INK2_CARDS=1 bash engine-inkling2/run.sh DATA [CTX]`. The whole model does not fit on one card (experts
+**Since 26 Nov evening the one-card build is faster with the same bits; see
+[One P100: 27 % faster writing](#one-p100-27--faster-writing-the-same-bits-26-nov-evening). This section describes how it
+works and the numbers of 23 Nov.**
+
+The same engine for **one Tesla P100 16 GB** and as little RAM as it takes: `build/ink2_1c` (from `src/` with `-DINK2_NC=1`
+since 26 Nov, before from `src-1c/`; built by `build.sh`), run with `INK2_CARDS=1 bash engine-inkling2/run.sh DATA [CTX]`. The whole model does not fit on one card (experts
 15.4 GiB, the rest ~3.5 GiB with a 32k context), so the experts that are used most stay in VRAM and the others wait in RAM:
 
 - **Placement:** after everything else is on the card, the experts fill what is left in the order of `data/plan_1c.txt`
@@ -393,8 +689,9 @@ the page cache while loading. With the drafter 6 GB was too little.
 Switches (environment of `run.sh`): `INK2_CARDS=1`, `INK2_LOSSY=1`, `CUDA_VISIBLE_DEVICES` (the card, default 0),
 `INK2_1C_CACHE_MB` (the cache of RAM experts, 1536), `INK2_1C_MARGIN_MB` (VRAM left free, 150), `INK2_1C_PLAN` (the order),
 `INK2_1C_EXP_MB` (at most this much for the static experts), `INK2_1C_STAGE_MB` (64, the reading path's two staging buffers),
-`INK2_1C_SCRATCH_MB` (256, a window's RAM experts beyond the cache), `INK2_RTRACE=FILE` (the writing path's routing, for
-`tools/plan_1c.py`).
+`INK2_1C_SCRATCH_MB` (256 in the engine, 0 in `run.sh` since 26 Nov: a window's RAM experts beyond the cache),
+`INK2_1C_SHARE` (0 in the engine, 1 in `run.sh` since 26 Nov: cache slots also in the reading path's buffers, p63),
+`INK2_RTRACE=FILE` (the writing path's routing, for `tools/plan_1c.py`).
 
 Checked from a clean clone of this branch on our machine (23 Nov, CUDA 12.4, `HOST_CXX=g++-13`, card 0): `build.sh` in 2 min
 (now also `build/ink2_1c`), then `INK2_CARDS=1 run.sh DATA 40960` and the same with `INK2_LOSSY=1`:
@@ -669,6 +966,72 @@ and not, came back byte for byte as before. A tool call looping in its JSON ende
 `max_tokens` (30,000 tokens, 9.4 s), and a looping answer after 1.9 s. When a client left, the engine stopped 0.1 s later;
 before, it ran on to `max_tokens`. These switches go to the server, so set them before `run.sh`.
 
+**The same tool call again and again (26 Nov).** In a coding agent (OpenCode), the model called one `Select-String` 17
+times in a row. It got the same 10,035-character result every time and wrote the same reasoning, text and call every time,
+until the user wrote that it was going in circles; by then the context had grown from ~100k to 248k tokens. The agent sends
+every earlier step back with its reasoning, so the prompt held N identical copies of one whole step, and greedy decoding
+wrote one more. The guard above watches only one reply, so it could not see this. Since then:
+
+- When a conversation ends in `INK2_LOOP_TURNS` (3; 0 = off) steps back to back with the same tool calls (names and
+  arguments, compared as canonical JSON) and the same results, the server puts a system message after the last result
+  ("You have called bash with exactly the same arguments 3 times in a row and got the same result each time: you are in a
+  loop. Do not make that call again. …"), and the model writes its turn from there. The client never sees that message.
+- If the model writes the same call anyway, the call is dropped (`INK2_LOOP_DROP`, 1; 0 = kept). A reply left without a call
+  ends with "[ink2_server] I stopped here: …", so the agent stops and the user sees why.
+- The log prints "a loop across turns: N x bash", `timings` gets `loop_turns` and `loop_dropped`, and `/metrics` gets
+  `llamacpp:loop_turns_total` and `llamacpp:loop_calls_dropped_total`. Without such a loop the prompt's tokens and the
+  replies stay the same as before.
+
+We rebuilt the real conversation from the agent's database, with the agent's own system prompt and 55 tools taken from one
+request it sent to a catcher. Without the change, that rebuilt request gave the session's own reply bit for bit. With the
+change, at 3, 4 and 10 repeats, the model changed its approach every time ("I'm in a loop. Let me stop calling bash and use
+the edit tool", then an `edit`, a script that replaces the block, or another command).
+
+Two other ideas did not help:
+- A note at the start of the model's own reasoning (`INK2_LOOP_MODE=r`; `s` = the system message, `sr` both) never helped,
+  also with two stronger wordings: the model planned anew, then copied the old text and call.
+- Cutting the repeated call and letting the model go on from a second note gave 16,000 tokens of short reasoning and
+  answer parts that copied the old text. The guard above starts again with each part, so it did not see them.
+
+On all 144 sessions of that agent's database (8,618 steps), the check fires 17 times, each one a real loop (14 in that
+session, the same failing command 3-4 times, a refused command 3 times); the model then wrote the same call again in 15 of
+them. Plain, streamed, tool-call and almost-loop requests (2 repeats, 3 calls with different results, 3 repeats and then a
+user message) give the same tokens as before. When the user really asks for the repetition ("run `date` five times"), the
+model ran `date +%s.%N` after three equal results instead of a fourth plain `date`. `INK2_LOOP_SYSTEM` and `INK2_LOOP_NOTE`
+set other texts (`{what}`: the tools' names, `{n}`: how many times).
+
+**At 125k of context (26 Nov evening).** A user wrote that the loops had become rarer since the last update but came back at
+~125k of context. We found two kinds that the guards above let through:
+
+- In the same agent's database, at 131,901 tokens of context, the reasoning went over the same 13 points of its code again
+  and again, numbered on as items 16 to 257: 53,178 characters, no answer and no call. The reasoning's rule never cut it,
+  since every copy had new numbers.
+- With ~126k tokens of this repository's docs as the prompt and "a reference of every environment variable" asked at low
+  effort with 16,000 tokens to write, the reasoning looped and was cut (122 characters 16.6 times). The answer then ended in
+  154 copies of one line (``- `STRATA_VISION_CUDA` — (see above)``), 5,700 characters, too few for the 16,000-character
+  limit. At high effort the reasoning repeated two lines 57 times and was cut, and that answer ended in 57 copies of a block
+  of six lines ("… — see above."), 11,000 characters.
+
+Since then `serve/ink2_server.py`:
+
+- reads a reasoning a second time with every run of digits as one sign and every run of white space as one space
+  (`INK2_LOOP_MASK`, 1; 0 = off). That 131k reasoning is cut at 13,440 characters, after 3 rounds of the 13 points, and the
+  model writes its answer. Answers and tool calls are not read this way, since a file can be all numbers.
+- cuts an answer or a tool call that repeats a paragraph back to back over 1,500 characters: a block of 200-8,000 characters
+  3 times, or one of 48-199 characters 8 times (`INK2_LOOP_PAR`, 1; 0 = off). The reply keeps the block's first copy, and a
+  block of table rows stays with the 16,000 rule. The answer above is cut at 22,144 characters, with the whole reference up to
+  the first "(see above)".
+- sees two more loops across turns: a cycle of 2 or 3 steps repeated twice with the same results (`INK2_LOOP_CYCLE`, 2; 0 =
+  off), and 4 of the same call in a row whose results differ only in digits, such as times or ids (`INK2_LOOP_NORM`, 4; 0 =
+  off). Their system message names the calls.
+
+On the agent's whole database (144 sessions: 8,171 reasonings, 3,381 answers, 5,960 tool arguments, 8,618 steps), the new
+rules cut only that one reasoning. `tools/loop_check.py` now also checks the numbered review and a looping paragraph.
+On the engine, requests without a loop (plain, streamed, tool calls close to a loop) gave the same tokens as before, 6 of 6.
+The 125k question above, run again through the new server, ended with `finish_reason` "stop" after 13,545 tokens instead of
+running to its 16,000 (22,095 characters of answer, the reference whole). The masked reading costs about 0.13 ms of CPU a
+written token in a 60,000-character reasoning.
+
 ## How it works
 
 - **Split:** query heads 12 + 12 and KV heads 4 + 4 per card; every expert's FF split in half (gate and up rows, down
@@ -709,7 +1072,18 @@ off), `INK2_PARK_MIN` (1024, shorter conversations are read again), `INK2_FUSE2`
 controllers, 4 the norms and matrices; 1 the depth mixes and 8 the routing measured no gain), `INK2_Q8G` (1, the Q8 experts
 of the reading path by `k_q8_gemm5`; 0 = f32 copies and cuBLAS), `INK2_TILE_S` (1, expert tiles of 8 and 4 tokens),
 `INK2_CATM` (0, see below), `INK2_ATT_ROWS` (1, p38), `INK2_NUMA` (1, p41: the reading exchange's buffers on the writing
-card's node; 2 the other card's, 0 the scheduler's), `INK2_1C_MARGIN_MB` (150 with two cards, VRAM left after the experts).
+card's node; 2 the other card's, 0 the scheduler's), `INK2_1C_MARGIN_MB` (150 with two cards, VRAM left after the experts),
+and from 26 Nov (p47-p57, each at its old value = the old code, all the same bits): `INK2_AMAX` (1, the argmax on the cards;
+0 the logits to the host), `INK2_G1WPB` (2, warps a block of the dense Q8 matrices of a single token; 8 before),
+`INK2_G1W` (4, rows a warp for them; 0 the block kernel), `INK2_MIX3` (1, the depth mixes of few rows in two launches),
+`INK2_XLL` (1, single-token exchanges as 8-byte words), `INK2_CKSPARE` (1, the spare checkpoint buffer made between requests),
+`INK2_COMB2` (3 since p59, 4 blocks a head or the values ahead in registers; 1 p57's parallel join; 0 `k_attn_comb`), `INK2_R7TPB` / `INK2_R6WPB` (256 / 4, the expert
+kernels' blocks of a single token; smaller measured no gain), `INK2_G6` (0, p50, see below). `INK2_PF_ZIP` (2 in this build since 26 Nov, 0 before; 2 or 3 = so many reading chunks at once, see above; off by itself when its buffers do not fit beside the experts), and from 26 Nov (p59, p61): `INK2_COMB4_MIN` (48, parts from which `INK2_COMB2=3` uses its blocks), `INK2_ATT_W` (1, a draft window's rows in one block on the full layers; 0 one block a row) and `INK2_ATT_W_MIN` (64 parts).
+Server switches (environment of `serve/ink2_server.py`): `INK2_EFFORT` (0.2 = low), `INK2_OA_MTP` (3), `INK2_OA_LOOKUP`
+(15), `INK2_LOOP_TEXT` (16000), `INK2_LOG_EVERY` (60), and from 26 Nov `INK2_LOOP_TURNS` (3: so many steps back to back with
+the same tool call and the same result get the loop's system message; 0 = off), `INK2_LOOP_DROP` (1), `INK2_LOOP_MODE`
+(s), and from the evening of 26 Nov `INK2_LOOP_MASK` (1), `INK2_LOOP_PAR` (1), `INK2_LOOP_CYCLE` (2) and `INK2_LOOP_NORM` (4),
+see [Loops](#loops-in-the-reasoning-the-answer-or-a-tool-call).
 Engine flags: `--model`, `--mtp`, `--draft-vocab`, `--ctx`,
 `--serve SOCK`, or `--tokens FILE [--gen N] [--logits F] [--logits-all F] [--dump DIR]` for tests (`--logits-all`: every row of the last window).
 
@@ -734,3 +1108,13 @@ off (`INK2_CATM=1` turns it on). The small expert tiles in a kernel of their own
 instead of 2 (the same bits, 322 → 324 ms). One exchange instead of 4 slices on short pieces (329 against 322 ms). Our own
 GEMM for the dense Q8 matrices (an idea from `iammrduncan/tensorless`): not built, the profile leaves it little, 3 % for
 their f32 copies on a 128-token piece and cuBLAS at ~6.6 TFLOPS on the products.
+
+For p47-p57 (25-26 Nov, 125 W, all exact): the reading path's expert tiles with 8 × 8 values a thread (`INK2_G6`, 3.5 %
+slower; a micro test of the GEMM alone: no faster at 125 W, where it is nearer the power limit than the instruction limit);
+the single-token expert kernels in smaller blocks (`INK2_R7TPB` 128 / 64, `INK2_R6WPB` 2 / 1: slower); the attention's
+parts first copied to shared memory before they are joined (p58: +0.9 % at 64k, -0.6 % on short prompts); a reading chunk of
+1,024 tokens (-6 %; 4,096 does not fit the ring) and an exchange in 1 / 2 / 8 slices instead of 4 (the same or slower). Not
+exact, so measured only: the drafter's gate at 0.5 / 0.6 / 0.8 / 0.9 instead of 0.7 and 5 or 7 drafts instead of 3 (at best
++0.3 %, worse on some kinds of prompt), and letting the drafter rest after a call that drafted nothing (p48: -1.5 to -2.4 %;
+after p47 such a call costs less than the drafts it would lose). Our own drafter (trained on the model's own answers, three
+rounds) is not in this build: the official one stays.
