@@ -354,18 +354,26 @@ Native IQ3 decode and prefill kernels (bit-exact against ggml reference) put the
 A routing histogram (`INK2_ROUTLOG=1`) shows a 25-30× hotspot skew per layer, so a plan file (`INK2_1C_PLAN`) keeps the hottest experts resident
 and a weighted slot cache (`ECache`) streams the rest from pinned RAM.
 
-Measured 2026-11-26, same day, same stack, dspark MTP drafter, 1× P100 at 150 W:
+Measured 2026-11-26, same day, same stack, dspark MTP drafter, 1× P100 at 150 W. Figures are for the engine after the
+upstream p43-p61 merge (see the note below); the pre-merge numbers were within the day-to-day drift except where noted:
 
-| Pack | read 13.5k | read 62k | write 12.6k | write 2.7k | write 62k | pack |
-|---|---|---|---|---|---|---|
-| **GSQ IQ3_XS** (production default here) | 490.8 | 359 | **41.9** | 47.1 | **35.2** | 10.6 GB |
-| AD IQ3_S (native kind-4, own plan) | 498.9 | – | 34.1 | 47.1 | – | 13.3 GB |
-| NVFP4-Q8_0 | **598.5** | **416** | 22.0 | 25.8 | 16.7 | 19.6 GB |
+| Pack | read 13.5k | read 35k | read 62k | write 12.6k | write 2.7k | write 35k | write 62k | pack |
+|---|---|---|---|---|---|---|---|---|
+| **GSQ IQ3_XS** (production default here) | 490.8 | 415.7 | 359 | **44.1** | 47.1 | **38.1** | **35.2** | 10.6 GB |
+| AD IQ3_S (native kind-4, own plan) | 498.9 | – | – | 34.1 | 47.1 | – | – | 13.3 GB |
+| NVFP4-Q8_0 | **598.5** | 492.6 | **416** | 22.0 | 25.8 | 21.5 | 16.7 | 19.6 GB |
 
 tok/s on the strict `comp=400` decode probe (write), and on a 465-paragraph prompt rebuild (read).
 IQ3 nearly doubles the writing speed of NVFP4 because each token touches 8 experts and IQ3 moves fewer bytes per pick;
 NVFP4 keeps the reading crown because its tiles amortize the PCIe streaming over a whole chunk.
 The IQ3_XS hot-expert plan (`data/plan_1c.txt`) ships with the engine; per-pack plans come from `INK2_ROUTLOG` traffic.
 P100 has no reachable tensor cores for this work (ptxas rejects wmma/mma at sm_60), so these sit on the fp32 SIMT roof.
+Reads at 35k-64k need `INK2_RING=4096` (a chunk plus its window must fit the ring); `build.sh` now builds `ink2_1c` that way.
+
+**Upstream merge note (same night, 2026-11-26).** `src-1c` carries upstream's whole `ink2_kern.cuh` (p38 att-rows, p61
+`k_attn_decw`, comb4/comb5) and the merged `ink2_pf.cuh` / `ink2_v1.cu` (10 conflicts resolved, native IQ3 kept).
+Measured before/after the port on the same day: IQ3_XS write 12.6k 43.1 → **44.1**, deep write at 35.8k 36.8 → **38.1**,
+reads unchanged, NVFP4 parity. Upstream's +27% write claim does not reproduce at 150 W (their tuning ran at 185 W).
+A 5.2k needle probe answers exactly as the golden run and the Canberra check is exact on the merged engine.
 
 Production unit: `systemd` `ink2.service` (engine + OpenAI front on :8090) + `ink2-stat.service` (live dashboard on :8091).
