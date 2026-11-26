@@ -19,6 +19,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <pthread.h>   // p41 (upstream port): NUMA node of a card, for the zip exchanges' pinned pages
+#include <sched.h>
+#include <sys/syscall.h>
 
 #include <algorithm>
 #include <array>
@@ -323,6 +326,10 @@ struct Conv {
 
 }   // namespace iq3
 
+__global__ void k_f2h43(const float* x, __half* y, size_t n) {   // p43
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(x[i]);
+}
 struct LW {   // one card's part of a physical layer
     bool full = false;
     int nrq = 0;
@@ -393,9 +400,29 @@ struct PFB {
     unsigned seq = 1;
 };
 
+// zip (INK2_PF_ZIP): a reading chunk's own buffers and its exchange in flight, for several chunks at once on a card
+struct ZCtx {
+    float *cur, *B[MAXB], *prel, *bankS, *bankO, *ms3 = nullptr, *ab, *MO, *tau, *pfeat = nullptr;   // ms3: chunks 1.. only
+    int* pos = nullptr;
+    int nb = 0;
+    float* hbuf[2] = {};
+    cudaEvent_t evp[PFB::XS_MAX], evd[2][PFB::XS_MAX], evh, evb;
+    unsigned seq = 1;
+    float* py = nullptr;   // the exchange in flight: its rows (ab or MO), their number, its parity, its number
+    int pC = 0, ppar = 0;
+    unsigned psq = 0;
+    bool want = false;     // its slices are on their way to RAM, the other card's are not ordered back yet
+};
+
 struct Card {
     PFB P;
+    static constexpr int ZMAX = 3;
+    ZCtx Z[ZMAX];   // zip
+    int zc = 0;     // zip: the chunk whose buffers P points at
+    int zn = 1;     // zip: chunks at once in this read
     DSW D;   // p6
+    float* amv_r = nullptr;   // p47: each written row's argmax on this card (value, index)
+    int* ami_r = nullptr;
     int dev = 0, c = 0;
     cudaStream_t st;
     LW L[NPHYS];
@@ -407,6 +434,8 @@ struct Card {
     __half *kc[NSLOT], *vc[NSLOT];
     KV8 q8[NSLOT];   // p18: the full slots' int8 caches (INK2_KV8); window slots and the f16 mode leave them null
     size_t part_n = 0;   // p18: K.part's floats (the reading path's S shares it in the int8 mode)
+    bool pf_rec = false;   // p63: alloc() records the reading path's allocations (alloc_pf) in pf_regions
+    std::vector<std::pair<uint8_t*, size_t>> pf_regions;
     float *sk[NSLOT], *sv[NSLOT], *sa[NSLOT], *sf[NSLOT];
     // scratch
     float *x0, *cur, *B[MAXB], *prel, *bankS, *bankO, *X3, *MS, *XC[4], *xm, *g64, *gp, *fpp, *NQ, *NK, *NV, *q, *k, *v, *kcv, *vcv, *r,
@@ -429,6 +458,7 @@ struct Card {
 struct Xch {
     float* buf[NC][2];
     volatile unsigned* flag[NC];
+    unsigned long long* ll[NC][2] = {};   // p52: the 8-byte word buffers (INK2_XLL)
 };
 
 static std::function<void(int)> g_pf;   // p-f: prefill progress sink; set by --serve while a request reads
@@ -453,6 +483,10 @@ struct Engine {
     // same bits each: 1: +0.1 %; 2: single tokens +2.7 %, windows +1.2..1.5 %; 4: +7.1 % / +0.2..1.5 %; 8: +0.1 % / -1.8..-2.7 % (the last
     // block routes a window's rows one after another); 15: +9.3 % / -2.0..+0.2 %. Default 6
     int fuse2 = getenv("INK2_FUSE2") ? atoi(getenv("INK2_FUSE2")) : 6;
+    // p49: the writing path's weight kernels in smaller blocks (the same sums): gate_up threads, down warps, dense Q8S T = 1 warps
+    int r7tpb = getenv("INK2_R7TPB") ? atoi(getenv("INK2_R7TPB")) : 256;
+    int r6wpb = getenv("INK2_R6WPB") ? atoi(getenv("INK2_R6WPB")) : 4;
+    int g1wpb = getenv("INK2_G1WPB") ? atoi(getenv("INK2_G1WPB")) : 2;
     bool ilv = getenv("INK2_FP4_ILV") != nullptr;   // p4d off: NVFP4 experts interleaved as in the file (the older kernels need it)
     bool rows2 = getenv("INK2_ROWS2") != nullptr;   // p4b off: p4a's NVFP4 writing kernel
     bool gemm5 = getenv("INK2_GEMM5") ? atoi(getenv("INK2_GEMM5")) != 0 : true;
@@ -461,6 +495,15 @@ struct Engine {
     int iqh = getenv("INK2_IQHALF") ? atoi(getenv("INK2_IQHALF")) : 0;   // p41 A1: f16-pair dequant tables in k_iq_gemm5 (products off by one fp16 rounding)
     int iqmm = getenv("INK2_IQMMA") ? atoi(getenv("INK2_IQMMA")) : 0;   // p41 A2: the 128-token tile on mma.sync m16n8k16, f16 fragments, f32 sums
     int iqmt = getenv("INK2_IQMT") ? atoi(getenv("INK2_IQMT")) : 0;   // p41 B1: T>1 windows read each picked expert once (k_mt_jobs + k_*_mt)   // p38: 128-token tiles first in the native prefill GEMM (0 = the 64/32/16 ladder)
+    int g6 = getenv("INK2_G6") ? atoi(getenv("INK2_G6")) : 0;   // p50: reading's 64-token expert tiles by k_fp4_g6 (32 / 16 = its step; 0 off)
+    bool mix3 = getenv("INK2_MIX3") ? atoi(getenv("INK2_MIX3")) != 0 : true;   // p51: the depth mixes of few rows in two launches
+    bool xll = getenv("INK2_XLL") ? atoi(getenv("INK2_XLL")) != 0 : true;   // p52: T = 1 exchanges as 8-byte words (value | sequence)
+    int g1w = getenv("INK2_G1W") ? atoi(getenv("INK2_G1W")) : 4;   // p53: dense Q8S T = 1 by k_gemv8_t1w, rows a warp (1 / 2 / 4; 0 off)
+    bool ckspare = getenv("INK2_CKSPARE") ? atoi(getenv("INK2_CKSPARE")) != 0 : true;   // p55: a spare checkpoint buffer made between requests
+    const int att_w = getenv("INK2_ATT_W") ? atoi(getenv("INK2_ATT_W")) : 1;   // p61: a window's rows in one block of k_attn_decw (full layers)
+    const int att_w_min = getenv("INK2_ATT_W_MIN") ? atoi(getenv("INK2_ATT_W_MIN")) : 64;   // p61: from so many parts (64 = 4k; kodachat -0.3 % below)
+    int comb2 = getenv("INK2_COMB2") ? atoi(getenv("INK2_COMB2")) : 3;   // p57: 1 k_attn_comb2 (the parts' max and weights in parallel); p59: 3 k_attn_comb4 / comb5 from INK2_COMB4_MIN parts
+    const int comb4_min = getenv("INK2_COMB4_MIN") ? atoi(getenv("INK2_COMB4_MIN")) : 48;   // p59
     int xsplit = getenv("INK2_XSPLIT") ? std::max(1, std::min(PFB::XS_MAX, atoi(getenv("INK2_XSPLIT")))) : 4;   // p19d: slices of an exchange (1: xch_pf; 22. 11.: 2 / 3 / 4 = 14k 876 / 896 / 914)   // p19b: one block a tile of 64 / 32 / 16 tokens (0: k_fp4_gemm)
     bool pf_deq = getenv("INK2_PF_DEQ") != nullptr;  // p3c: NVFP4 experts of the reading path dequantized to f32 + cuBLAS (p3b)
     bool catm = getenv("INK2_CATM") ? atoi(getenv("INK2_CATM")) != 0 : false;   // p27: the input projections in one call a group of rows (23. 11.: 128 tokens 322 -> 320 ms, routing ties move: off)
@@ -474,6 +517,15 @@ struct Engine {
     int pfc = RING >= 4096 ? 2048 : RING - SWA;   // p3: INK2_PF_CHUNK, tokens a reading chunk (p31: RING - SWA with a smaller ring)
     int pf_min = 31;                          // p3: INK2_PF_MIN, shortest piece that goes the reading path (INK2_PF_OFF: never); p23: 41, was MAXT + 1; p27: 31
     std::atomic<unsigned> pf_rec[NC];         // p3: the exchange each card has recorded
+    // zip: INK2_PF_ZIP=n (2 or 3; 0 = off): n consecutive reading chunks at once, their steps taking turns on each card's
+    // stream, so a chunk's exchange crosses PCIe while the other chunks compute. Every launch and cuBLAS call is the same,
+    // chunk by chunk, so the output is the same to the bit. Off by itself when its buffers would push experts to RAM
+    int zip = getenv("INK2_PF_ZIP") ? atoi(getenv("INK2_PF_ZIP")) : 2;
+    std::atomic<unsigned> zrec[Card::ZMAX][NC];   // as pf_rec, for each of the chunks
+    float* h_x0z[Card::ZMAX] = {};                // chunks 1..: rows, positions, tau and raw marks (chunk 0: h_x0, h_pos, h_tau, h_raw)
+    int* h_posz[Card::ZMAX] = {};
+    float* h_tauz[Card::ZMAX] = {};
+    std::vector<char> h_rawz[Card::ZMAX];
     static constexpr int EB = 16, QS = 256;   // p3: experts dequantized at once; queries per attention block
     bool perm_on = getenv("INK2_PERM") ? atoi(getenv("INK2_PERM")) != 0 : false;   // p11: a window's expert jobs by expert (21. 11.: same speed, off)
     int feed_t = getenv("INK2_FEED_T") ? std::max(1, std::min(MAXT, atoi(getenv("INK2_FEED_T")))) : 8;   // p23: 8 rows (16 rows: 239 ms, 8 rows: 56 ms)   // windows of the writing path when reading (test: 1 = token by token)
@@ -492,6 +544,15 @@ struct Engine {
     static constexpr int DS_RING = 4096, DS_RING1 = 16384, DS_WIN1 = 12288;   // p14: the drafter's caches above 64k (layer 1 sees 12k)
     bool ds_ring = false;   // 21. 11.: 14k 641 -> 695 (2048: 700, +0.7 GB)   // p3d: queries per block in the full layers
     float* h_logits = nullptr;   // page-locked [MAXT][NV]
+    // p47: INK2_AMAX=1, the rows' argmax on the cards while writing; want_logits = the full rows are copied too
+    bool dev_amax = getenv("INK2_AMAX") ? atoi(getenv("INK2_AMAX")) != 0 : true;
+    bool want_logits = true;
+    float* h_amv2 = nullptr;   // page-locked [NC][MAXT]
+    int* h_ami2 = nullptr;
+    std::FILE* fdump = nullptr;   // p43: the featdump request's file (card 0 writes every reading chunk's features)
+    __half *fd_dev = nullptr, *fd_host = nullptr;
+    bool force_pf = false;        // p43: every piece through the reading path
+    bool share1c = NC == 1 && getenv("INK2_1C_SHARE") && atoi(getenv("INK2_1C_SHARE")) != 0;   // p63: cache slots in the reading path's buffers
     float s_invT = 0.0f;               // p36: 1 / temperature of this request (0: greedy)
     unsigned long long s_seed = 0;     // p36: its seed
     int n_past = 0;
@@ -548,6 +609,7 @@ struct Engine {
             std::fprintf(stderr, "allocfail %llu MiB after %llu MiB tag %s\n", (unsigned long long)(bytes >> 20), (unsigned long long)(K.vram >> 20), vt[K.c].c_str()); throw std::runtime_error("oom");
         }
         if (getenv("INK2_ALLOC_LOG")) { FILE* ff = fopen("/tmp/alloc_v1.txt", "a"); fprintf(ff, "%s %llu %llu\n", vt[K.c].c_str(), (unsigned long long)(bytes >> 10), (unsigned long long)(K.vram >> 10)); fclose(ff); } vtag[K.c][vt[K.c]] += bytes;K.vram += bytes;
+        if (K.pf_rec) K.pf_regions.push_back({(uint8_t*) p, bytes});   // p63
         return p;
     }
     float* dev(Card& K, size_t floats) {
@@ -1113,6 +1175,45 @@ struct Engine {
         std::string slots;
         vt[K.c] = "predpomnilnik";
         uint8_t* scr = scratch > 0 ? (uint8_t*) alloc(K, (size_t) scratch) : nullptr;   // p34
+        std::vector<std::vector<uint8_t*>> shs(NPHYS);   // p63: each layer's slots in the reading path's buffers
+        size_t sh_bytes = 0;
+        if (share1c && mwt > 0) {
+            std::vector<std::pair<size_t, uint8_t*>> rg;   // (bytes left, next free address), 256-byte aligned
+            size_t sh_all = 0;
+            for (auto [p, b] : K.pf_regions) {
+                const size_t a = ((uintptr_t) p + 255) / 256 * 256 - (uintptr_t) p;
+                if (b > a) {
+                    rg.push_back({b - a, p + a});
+                    sh_all += b - a;
+                }
+            }
+            std::vector<int> want(NPHYS, 0), ord;
+            for (int lp = 0; lp < NPHYS; ++lp) {
+                const int s0 = std::min(NE - K.L[lp].nres, (int) ((double) cache * mw[lp] / mwt / (double) expert_bytes(lp)));
+                want[lp] = std::max(0, std::min(NE - K.L[lp].nres - s0, (int) ((double) sh_all * mw[lp] / mwt / (double) expert_bytes(lp))));
+                ord.push_back(lp);
+            }
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return expert_bytes(a) > expert_bytes(b); });   // the big slots first
+            for (bool more = true; more;) {   // a slot a layer in turn, so a short buffer list shares out evenly
+                more = false;
+                for (int lp : ord) {
+                    if ((int) shs[lp].size() >= want[lp]) continue;
+                    const size_t eb = expert_bytes(lp), need = (eb + 255) / 256 * 256;
+                    std::sort(rg.begin(), rg.end(), [](auto& a, auto& b) { return a.first < b.first; });   // the tightest piece that fits
+                    auto it = std::find_if(rg.begin(), rg.end(), [&](auto& r) { return r.first >= eb; });
+                    if (it == rg.end()) {
+                        want[lp] = (int) shs[lp].size();
+                        continue;
+                    }
+                    shs[lp].push_back(it->second);
+                    sh_bytes += eb;
+                    const size_t take = std::min(need, it->first);
+                    it->first -= take;
+                    it->second += take;
+                    more = true;
+                }
+            }
+        }
         for (int lp = 0; lp < NPHYS; ++lp) {
             LW& L = K.L[lp];
             ECache& c = L.ec;
@@ -1122,16 +1223,26 @@ struct Engine {
                 std::fprintf(stderr, "iq3dbg cache c%d L%d: c.eb=%zu c.gb=%zu nres=%d scratch=%lld\n", K.c, lp, c.eb, c.gb,
                              L.nres, (long long) scratch);
             c.S = mwt > 0 ? std::min(NE - L.nres, (int) ((double) cache * mw[lp] / mwt / (double) c.eb)) : 0;
-            slots += " " + std::to_string(c.S);
-            if (L.nres == NE) continue;   // p34: a layer with RAM experts gets the assign kernel even with no slot (the scratch)
             c.S = std::max(c.S, 0);
+            c.S0 = c.S;   // p63
+            c.S += (int) shs[lp].size();
+            slots += " " + std::to_string(c.S0) + (shs[lp].empty() ? "" : "+" + std::to_string(shs[lp].size()));
+            if (L.nres == NE) continue;   // p34: a layer with RAM experts gets the assign kernel even with no slot (the scratch)
             c.scr = scr;
             c.scr_bytes = (size_t) std::max(0LL, scratch);
             c.scr_list = (int*) alloc(K, (size_t) MAXT * TOPK * 4);
             c.nscr = (int*) alloc(K, 4);
             CK(cudaMemset(c.nscr, 0, 4));
-            c.mem = c.S ? (uint8_t*) alloc(K, (size_t) c.S * c.eb) : nullptr;
-            cache_bytes += (size_t) c.S * c.eb;
+            c.mem = c.S0 ? (uint8_t*) alloc(K, (size_t) c.S0 * c.eb) : nullptr;
+            cache_bytes += (size_t) c.S0 * c.eb;
+            {   // p63: the slots' addresses
+                std::vector<uint8_t*> a(std::max(c.S, 1), nullptr);
+                for (int s = 0; s < c.S0; ++s) a[s] = c.mem + (size_t) s * c.eb;
+                for (int s = c.S0; s < c.S; ++s) a[s] = shs[lp][s - c.S0];
+                void* d = alloc(K, a.size() * sizeof(void*));
+                CK(cudaMemcpy(d, a.data(), a.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                c.sp = (uint8_t* const*) d;
+            }
             c.slot_of = (int*) alloc(K, NE * 4);
             CK(cudaMemset(c.slot_of, 0xFF, NE * 4));
             c.exp_of = (int*) alloc(K, (size_t) std::max(c.S, 1) * 4);
@@ -1150,7 +1261,10 @@ struct Engine {
             c.nfill = (int*) alloc(K, 4);
         }
         vt[K.c] = "ostalo";
-        std::fprintf(stderr, "ink2_1c: predpomnilnik strokovnjakov iz RAM-a %.2f GiB, reze po plasteh:%s\n", cache_bytes / 1073741824.0, slots.c_str());
+        const std::string who = NC == 1 ? "ink2_1c" : "ink2_v1: kartica " + std::to_string(K.c);   // p40
+        if (NC == 1 || cache_bytes)
+            std::fprintf(stderr, "%s: predpomnilnik strokovnjakov iz RAM-a %.2f GiB (+ %.2f GiB v medpomnilnikih branja, INK2_1C_SHARE), reze po plasteh:%s\n",
+                         who.c_str(), cache_bytes / 1073741824.0, sh_bytes / 1073741824.0, slots.c_str());
         std::string per;
         for (int lp = 0; lp < NPHYS; ++lp) per += " " + std::to_string(K.L[lp].nres);
         std::fprintf(stderr, "ink2_1c: strokovnjaki v VRAM %.2f GiB, v RAM-u %.2f GiB (prosto je bilo %.2f GiB, rezerva %lld MiB); po plasteh:%s\n",
@@ -1388,8 +1502,19 @@ struct Engine {
             CK(cudaHostAlloc((void**) &f, 64, cudaHostAllocMapped | cudaHostAllocPortable));
             *f = 0;
             X.flag[c] = f;
+            for (int p = 0; p < 2; ++p) {   // p52
+                CK(cudaHostAlloc((void**) &X.ll[c][p], (size_t) MAXT * N * 8, cudaHostAllocMapped | cudaHostAllocPortable));
+                std::memset(X.ll[c][p], 0, (size_t) MAXT * N * 8);
+            }
         }
         CK(cudaHostAlloc((void**) &h_logits, (size_t) MAXT * NV * 4, cudaHostAllocPortable));
+        CK(cudaHostAlloc((void**) &h_amv2, (size_t) NC * MAXT * 4, cudaHostAllocPortable));   // p47
+        CK(cudaHostAlloc((void**) &h_ami2, (size_t) NC * MAXT * 4, cudaHostAllocPortable));
+        each_card([&](int c) {
+            CK(cudaSetDevice(cards[c].dev));
+            cards[c].amv_r = (float*) alloc(cards[c], MAXT * 4);
+            cards[c].ami_r = (int*) alloc(cards[c], MAXT * 4);
+        });
         if (getenv("INK2_PF_CHUNK")) pfc = std::max(MAXT, atoi(getenv("INK2_PF_CHUNK")));
         if (pfc + SWA - 1 > RING) throw std::runtime_error("INK2_PF_CHUNK: a chunk and its window (RING - SWA + 1) do not fit the ring");   // p31
         if (getenv("INK2_PF_MIN")) pf_min = std::max(1, atoi(getenv("INK2_PF_MIN")));
@@ -1406,6 +1531,13 @@ struct Engine {
         CK(cudaHostAlloc((void**) &h_pos, (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &h_tau, (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
         for (int c = 0; c < NC; ++c) pf_rec[c] = 0;
+        for (int z = 0; z < Card::ZMAX; ++z)
+            for (int c = 0; c < NC; ++c) zrec[z][c] = 0;
+        if (zip && !(NC == 2 && xsplit > 1 && pf_min < (1 << 30) && zip > 1)) {
+            std::fprintf(stderr, "ink2_v1: INK2_PF_ZIP off: it takes 2 or 3, two cards, the reading path and INK2_XSPLIT above 1\n");
+            zip = 0;
+        }
+        zip = std::min(zip, (int) Card::ZMAX);
         if (pf_min < (1 << 30)) {
             each_card([&](int c) { alloc_pf(cards[c]); });
         }
@@ -1438,6 +1570,35 @@ struct Engine {
             CK(cudaHostAlloc((void**) &h_ami_pinned, NC * 4, cudaHostAllocPortable));
             CK(cudaHostAlloc((void**) &h_prev_pinned, NC * 4, cudaHostAllocPortable));
             ds_on = true;
+        }
+        if (zip) {   // zip: before the experts, which take the VRAM that is left, and only when every expert still fits beside it
+            const long long zb = (long long) (zip - 1) * ((long long) pfc * N * 4 * (ds_on ? 14 : 10) + (long long) pfc * 8);
+            long long spare[NC];
+            each_card([&](int c) { spare[c] = zip_spare(cards[c]); });
+            long long sp = spare[0];
+            for (int c = 1; c < NC; ++c) sp = std::min(sp, spare[c]);
+            if (sp < zb) {
+                std::fprintf(stderr, "ink2_v1: INK2_PF_ZIP off: its %lld MiB a card do not fit beside the experts (%lld MiB to spare)\n", zb >> 20, sp >> 20);
+                zip = 0;
+            } else {
+                for (int z = 1; z < zip; ++z) {
+                    CK(cudaHostAlloc((void**) &h_x0z[z], (size_t) std::max(MAXT, pfc) * N * 4, cudaHostAllocPortable));
+                    CK(cudaHostAlloc((void**) &h_posz[z], (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
+                    CK(cudaHostAlloc((void**) &h_tauz[z], (size_t) std::max(MAXT, pfc) * 4, cudaHostAllocPortable));
+                    h_rawz[z].assign((size_t) 1 << 16, 0);
+                }
+                each_card([&](int c) { zip_alloc(cards[c]); });
+                each_card([&](int c) { spare[c] = zip_spare(cards[c]); });   // what the driver really took (it rounds allocations up)
+                long long left = spare[0];
+                for (int c = 1; c < NC; ++c) left = std::min(left, spare[c]);
+                if (left < 0) {
+                    each_card([&](int c) { zip_free(cards[c]); });
+                    std::fprintf(stderr, "ink2_v1: INK2_PF_ZIP off: its buffers took more than the %lld MiB to spare beside the experts\n", sp >> 20);
+                    zip = 0;
+                } else {
+                    std::fprintf(stderr, "ink2_v1: INK2_PF_ZIP %d (reading chunks at once): %lld MiB a card of the %lld to spare beside the experts\n", zip, zb >> 20, sp >> 20);
+                }
+            }
         }
         each_card([&](int c) { place_experts(cards[c]); });   // p30
         if (ck_on) {   // p21
@@ -1492,7 +1653,15 @@ struct Engine {
     void gemv8_t1(Card& K, const Mat& m, const float* x, const Segs& sg) {
         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
         const int S = blocks >= 112 ? 1 : std::min(nch, (112 + blocks - 1) / blocks);
-        k_gemv8_t1<<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        if (g1w == 1 || g1w == 2 || g1w == 4) {   // p53: a warp's rows with all S parts
+            const int rpb = 8 * g1w;
+            if (g1w == 1) k_gemv8_t1w<1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else if (g1w == 2) k_gemv8_t1w<2><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1w<4><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        } else
+        if (g1wpb == 4) k_gemv8_t1<4><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        else if (g1wpb == 2) k_gemv8_t1<2><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        else k_gemv8_t1<8><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
     }
     // p6c: T rows with k_gemv8_t1's sums (the same parts S as at T = 1)
     template <int TT>
@@ -1585,7 +1754,10 @@ struct Engine {
     }
     void mix(Card& K, const States& S, const float* q, int nq, float* out, int T) {
         if (stare) k_mix<<<T, 256, 0, K.st>>>(S, q, nq, out);
-        else k_mix2<<<T, 768, 0, K.st>>>(S, q, nq, out);
+        else if (mix3 && T <= MAXT) {   // p51
+            k_mix3a<<<dim3(24, T), 32, 0, K.st>>>(S, q, nq);
+            k_mix3b<<<dim3(N / 256, T), 256, 0, K.st>>>(S, nq, out, T);
+        } else k_mix2<<<T, 768, 0, K.st>>>(S, q, nq, out);
     }
     States states(Card& K, const float* last) {
         States S{};
@@ -1837,20 +2009,52 @@ struct Engine {
             const int np = big ? nparts : L.full ? 2 * nparts : std::min(2 * nparts, (SWA + MAXT + KC2 - 1) / KC2 + 1);
             // p18: the parts wholly below f0 (f16 rows) by the f16 kernel, as in the 256k profile; the int8 one only from there
             const int kcb = big ? 128 : KC2, npf = !q8k ? np : (q8.k || q8.v) ? std::min(np, q8.f0 / kcb) : np;
-            const dim3 g16(npf, NKV_C, T), g8(np - npf, NKV_C, T);
-            if (npf > 0) {
-                if (big)
-                    k_attn_dec<128, false><<<g16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, 0);
-                else
-                    k_attn_dec<64, false><<<g16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, 0);
+            // p38: a window's rows side by side in grid x (they read the same keys at the same time: L2); INK2_ATT_ROWS=0 the old grid
+            static const bool att_rows = !getenv("INK2_ATT_ROWS") || atoi(getenv("INK2_ATT_ROWS")) != 0;
+            const int nt = att_rows ? T : 1;
+            const dim3 g16(npf * nt, NKV_C, T / nt), g8((np - npf) * nt, NKV_C, T / nt);
+            if (att_w && L.full && T >= 2 && np >= att_w_min) {   // p61: 2 or 4 rows of the window a block, K and V read once
+                // micro test (26. 11.): 2 rows a block for T = 2 and below 512 parts (32k), 4 from 512 parts for T >= 3
+                const int tt = T >= 3 && np >= 512 ? 4 : 2;
+                const dim3 w16(npf, NKV_C, (T + tt - 1) / tt), w8(np - npf, NKV_C, (T + tt - 1) / tt);
+                if (npf > 0) {
+                    if (tt == 4) {
+                        if (big) k_attn_decw<128, false, 4><<<w16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, 0, T);
+                        else k_attn_decw<64, false, 4><<<w16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, 0, T);
+                    } else {
+                        if (big) k_attn_decw<128, false, 2><<<w16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, 0, T);
+                        else k_attn_decw<64, false, 2><<<w16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, 0, T);
+                    }
+                }
+                if (np > npf) {
+                    if (tt == 4) {
+                        if (big) k_attn_decw<128, true, 4><<<w8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, npf, T);
+                        else k_attn_decw<64, true, 4><<<w8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, npf, T);
+                    } else {
+                        if (big) k_attn_decw<128, true, 2><<<w8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, npf, T);
+                        else k_attn_decw<64, true, 2><<<w8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, K.part, np, q8, npf, T);
+                    }
+                }
+            } else {
+                if (npf > 0) {
+                    if (big)
+                        k_attn_dec<128, false><<<g16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, 0, nt);
+                    else
+                        k_attn_dec<64, false><<<g16, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, 0, nt);
+                }
+                if (np > npf) {
+                    if (big)
+                        k_attn_dec<128, true><<<g8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, npf, nt);
+                    else
+                        k_attn_dec<64, true><<<g8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, npf, nt);
+                }
             }
-            if (np > npf) {
-                if (big)
-                    k_attn_dec<128, true><<<g8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, npf);
-                else
-                    k_attn_dec<64, true><<<g8, 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np, q8, npf);
-            }
-            k_attn_comb<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);
+            if (comb2 == 3 && np >= comb4_min && T <= 2) {   // p59: 4 blocks a head
+                k_attn_comb4<4, 32><<<dim3(NH_C * 4, T), 32, 0, K.st>>>(K.part, np, K.ao);
+                k_attn_comb4b<<<dim3(NH_C, T), 128, 0, K.st>>>(K.gate, K.ao, q8k && q8.rot);
+            } else if (comb2 == 3 && np >= comb4_min) k_attn_comb5<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);   // p59
+            else if (comb2) k_attn_comb2<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);   // p57
+            else k_attn_comb<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, q8k && q8.rot);
         } else {
             const int np = L.full ? nparts : std::min(nparts, (SWA + KC - 1) / KC + 1);
             k_attn_part<<<dim3(np, NH_C, T), 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np);
@@ -1868,6 +2072,9 @@ struct Engine {
                 k_xchg_convT<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi,
                                                    c, K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
                                                    ip % BLK == 0 ? K.B[K.nb++] : nullptr, hk ? hk + (size_t) 2 * MAXT * KVC : nullptr, T, K.F2);
+            else if (xll && NC > 1)   // p52
+                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.ll[c][par], X.ll[oc][par], K.dtok, xi, c, K.sa[slot], L.a_pconv,
+                                                     1.0f / sqrtf(NCONV + 1.0f), K.cur, ip % BLK == 0 ? K.B[K.nb++] : nullptr);
             else
             k_xchg_conv<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi, c,
                                               K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
@@ -1979,11 +2186,19 @@ struct Engine {
             k_fp4_mt<9, 1, 128><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.mjobs,
                                                                   K.nmjobs, K.EY, N);
         } else if (L.fp4 && (!ilv || L.gu_kind == 2)) {   // p4d: planar experts, gate_up by rows of 4 lanes, down by 288-block tiles; iq3: also the re-encoded layers of a native pack
-            k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
+            if (r7tpb == 64) k_fp4_rows7<36, 4, 64><<<dim3(2 * FF_C / 16, nj), 64, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
+                                                                            L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
+            else if (r7tpb == 128) k_fp4_rows7<36, 4, 128><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
+                                                                            L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
+            else k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
                                                                             L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
             constexpr int DNB = FF_C / 64, DNR = 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one)
-            k_fp4_rows6<DNB, DNR><<<dim3(N / (4 * DNR), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+            if (r6wpb == 1) k_fp4_rows6<DNB, DNR, 1><<<dim3(N / DNR, nj), 32, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                          K.EY, N, perm, L.dn_t);
+            else if (r6wpb == 2) k_fp4_rows6<DNB, DNR, 2><<<dim3(N / (2 * DNR), nj), 64, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                          K.EY, N, perm, L.dn_t);
+            else k_fp4_rows6<DNB, DNR><<<dim3(N / (4 * DNR), nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
                                                                           K.EY, N, perm, L.dn_t);
         } else if (L.fp4 && !stare && !rows2) {   // p4b: contiguous tiles of 288 blocks a warp (INK2_FP4_ILV); iq3: or the pack's own iq blocks
             if (T > 1 && iqmt)   // p41 B1: one job per (expert, up to 4 picks) instead of per pick; the same mjobs feed gate_up and down
@@ -2064,6 +2279,9 @@ struct Engine {
                 k_xchg_convT<<<1, 1024, 0, K.st>>>(K.MO, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi,
                                                    c, K.sf[slot], L.f_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr,
                                                    hk ? hk + (size_t) 2 * MAXT * KVC + (size_t) MAXT * N : nullptr, T, K.F2);
+            else if (xll && NC > 1)   // p52
+                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.ll[c][par], X.ll[oc][par], K.dtok, xi, c, K.sf[slot], L.f_pconv,
+                                                     1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr);
             else
             k_xchg_conv<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi, c,
                                               K.sf[slot], L.f_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr);
@@ -2292,10 +2510,53 @@ struct Engine {
         return d;
     }
 
+    // p41 (upstream port): a card's NUMA node (-1 unknown) from its PCI address; NodeBind keeps the calling thread on a
+    // node's CPUs while it faults in the pinned pages, so the pages land on the card's node.
+    static int card_node(int dev) {
+        char bus[32] = {};
+        if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
+        for (char* q = bus; *q; ++q) *q = (char) std::tolower((unsigned char) *q);
+        FILE* f = std::fopen((std::string("/sys/bus/pci/devices/") + bus + "/numa_node").c_str(), "r");
+        if (!f) return -1;
+        int n = -1;
+        if (std::fscanf(f, "%d", &n) != 1) n = -1;
+        std::fclose(f);
+        return n;
+    }
+    struct NodeBind {
+        cpu_set_t old;
+        bool on = false;
+        explicit NodeBind(int node) {
+            if (node < 0) return;
+            FILE* f = std::fopen(("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist").c_str(), "r");
+            if (!f) return;
+            char line[512] = {};
+            const bool got = std::fgets(line, sizeof line, f) != nullptr;
+            std::fclose(f);
+            if (!got) return;
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            int ncpu = 0;
+            for (char* tok = std::strtok(line, ",\n"); tok; tok = std::strtok(nullptr, ",\n")) {
+                int a = 0, b = 0;
+                const int k = std::sscanf(tok, "%d-%d", &a, &b);
+                if (k < 1) continue;
+                if (k == 1) b = a;
+                for (int c = a; c <= b && c < CPU_SETSIZE; ++c, ++ncpu) CPU_SET(c, &set);
+            }
+            if (!ncpu || pthread_getaffinity_np(pthread_self(), sizeof old, &old)) return;
+            on = pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
+        }
+        ~NodeBind() {
+            if (on) pthread_setaffinity_np(pthread_self(), sizeof old, &old);
+        }
+    };
+
     // ------------------------------------------------------------------------------------------------ p3: the reading path
     void alloc_pf(Card& K) {
         CK(cudaSetDevice(K.dev));
         vt[K.c] = "branje";
+        K.pf_rec = share1c;   // p63
         PFB& P = K.P;
         const size_t C = pfc, CN = C * N;
         P.C = pfc;
@@ -2435,6 +2696,7 @@ struct Engine {
         }
         P.h_cnt.resize(NE);
         P.h_offs.resize(NE + 1);
+        K.pf_rec = false;   // p63
     }
     // y[C][rows] = x[C][cols] . W^T, W row-major f32 [rows][cols]
     void sgemm(Card& K, const float* W, int rows, int cols, const float* x, int ldx, float* y, int ldy, int C) {
@@ -2514,6 +2776,136 @@ struct Engine {
         CK(cudaStreamWaitEvent(K.st, P.evd[par][ns - 1], 0));   // our own slices are out before the sum overwrites y
         const size_t n = (size_t) C * N;
         k_add_ord<<<(unsigned) ((n + 255) / 256), 256, 0, K.st>>>(y, P.tmp, n, c);
+    }
+    // zip (INK2_PF_ZIP): chunk 0 keeps the reading path's own buffers, the later chunks get copies of the ones that live across
+    // an exchange (the hidden state and its depth-mix states, the loop's banks and its fourth message, the exchanged rows,
+    // positions, the drafter's features: 14 x a chunk's rows, 252 MiB at 2,048 tokens); everything else is scratch within a
+    // step, and the other card's part of every chunk's exchange comes back into the one P.tmp (zx_recv)
+    long long zip_spare(Card& K) {   // place_experts' rule: the bytes left on the card when every expert stays on it (< 0: they do not)
+        CK(cudaSetDevice(K.dev));
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        const long long margin = (getenv("INK2_1C_MARGIN_MB") ? atoll(getenv("INK2_1C_MARGIN_MB")) : NC == 1 ? 400LL : 150LL) << 20;
+        long long budget = (long long) fr - margin - (long long) NPHYS * 2 * NE * 8;
+        if (getenv("INK2_1C_EXP_MB")) budget = std::min(budget, atoll(getenv("INK2_1C_EXP_MB")) << 20);
+        long long all = 0;
+        for (int lp = 0; lp < NPHYS; ++lp) all += (long long) expert_bytes(lp) * NE;
+        return budget - all;
+    }
+    void zip_alloc(Card& K) {
+        PFB& P = K.P;
+        const size_t C = pfc, CN = C * N;
+        CK(cudaSetDevice(K.dev));
+        vt[K.c] = "branje-zip";
+        ZCtx& A = K.Z[0];
+        A.cur = P.cur; A.prel = P.prel; A.bankS = P.bankS; A.bankO = P.bankO; A.ab = P.ab; A.MO = P.MO;
+        A.tau = P.tau; A.pos = P.pos; A.pfeat = K.D.pfeat;
+        for (int i = 0; i < MAXB; ++i) A.B[i] = P.B[i];
+        for (int i = 0; i < 2; ++i) A.hbuf[i] = P.hbuf[i];
+        for (int z = 1; z < zip; ++z) {
+            ZCtx& B = K.Z[z];
+            B.cur = dev(K, CN); B.prel = dev(K, CN); B.bankS = dev(K, CN); B.bankO = dev(K, CN); B.ms3 = dev(K, CN);
+            B.ab = B.MO = dev(K, CN);   // one buffer: ab is used up (the convolution) before the experts' sum is made
+            B.tau = dev(K, C); B.pos = (int*) alloc(K, C * 4);
+            B.pfeat = K.D.pfeat ? dev(K, 4 * CN) : nullptr;
+            for (int i = 0; i < MAXB; ++i) B.B[i] = dev(K, CN);
+            const int numa = getenv("INK2_NUMA") ? atoi(getenv("INK2_NUMA")) : 1;   // p41's placement for these exchange buffers too
+            NodeBind nb(numa == 0 ? -1 : card_node(numa == 2 && NC == 2 ? cards[NC - 1 - K.c].dev : K.dev));
+            for (int i = 0; i < 2; ++i) CK(cudaHostAlloc((void**) &B.hbuf[i], CN * 4, cudaHostAllocPortable));
+        }
+        for (int z = 0; z < zip; ++z) {
+            ZCtx& Z = K.Z[z];
+            for (int j = 0; j < PFB::XS_MAX; ++j) {
+                CK(cudaEventCreateWithFlags(&Z.evp[j], cudaEventDisableTiming));
+                for (int i = 0; i < 2; ++i) CK(cudaEventCreateWithFlags(&Z.evd[i][j], cudaEventDisableTiming));
+            }
+            CK(cudaEventCreateWithFlags(&Z.evh, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&Z.evb, cudaEventDisableTiming));
+        }
+        vt[K.c] = "ostalo";
+    }
+    void zip_free(Card& K) {   // zip_alloc undone (the experts would not all stay on the card beside it)
+        CK(cudaSetDevice(K.dev));
+        const size_t C = pfc, CN = C * N;
+        for (int z = 1; z < zip; ++z) {
+            ZCtx& B = K.Z[z];
+            for (float* q : {B.cur, B.prel, B.bankS, B.bankO, B.ms3, B.ab, B.tau, B.pfeat})
+                if (q) CK(cudaFree(q));
+            CK(cudaFree(B.pos));
+            for (int i = 0; i < MAXB; ++i) CK(cudaFree(B.B[i]));
+            for (int i = 0; i < 2; ++i) CK(cudaFreeHost(B.hbuf[i]));
+            const size_t b = ((B.pfeat ? 14 : 10) * CN + 2 * C) * 4;
+            K.vram -= b;
+            vtag[K.c]["branje-zip"] -= b;
+        }
+    }
+    void zip_load(Card& K, int id) {   // P points at chunk id's buffers
+        PFB& P = K.P;
+        const ZCtx& Z = K.Z[id];
+        P.cur = Z.cur; P.prel = Z.prel; P.bankS = Z.bankS; P.bankO = Z.bankO; P.ab = Z.ab; P.MO = Z.MO;
+        P.tau = Z.tau; P.pos = Z.pos; K.D.pfeat = Z.pfeat;
+        for (int i = 0; i < MAXB; ++i) P.B[i] = Z.B[i];
+        K.nb = Z.nb;
+        K.zc = id;
+    }
+    void zip_save(Card& K) { K.Z[K.zc].nb = K.nb; }
+    // xch_pf2 in three parts for the chunks of a zip. zx_start: the slices of the chunk P points at made and sent to RAM.
+    // zx_recv(id): the other card's slices of chunk id's exchange ordered back into P.tmp, which every chunk uses: it is
+    // called right after a sum (or at a chunk's first step), for the chunk whose sum comes next on the stream, so tmp is
+    // free (evb, recorded here on K.st, is behind the sum before) and the copy runs under the step that follows. zx_add, at
+    // the chunk's next step: wait for them and add
+    template <class F> void zx_start(Card& K, float* y, int C, F make) {
+        PFB& P = K.P;
+        ZCtx& Z = K.Z[K.zc];
+        const int c = K.c, ns = xsplit;
+        const unsigned sq = Z.seq++;
+        const int par = sq & 1;
+        for (int s = 0, r0 = 0; s < ns; ++s) {
+            const int r1 = C * (s + 1) / ns;
+            if (r1 > r0) make(r0, r1);
+            CK(cudaEventRecord(Z.evp[s], K.st));
+            CK(cudaStreamWaitEvent(P.sd, Z.evp[s], 0));
+            if (r1 > r0)
+                CK(cudaMemcpyAsync(Z.hbuf[par] + (size_t) r0 * N, y + (size_t) r0 * N, (size_t) (r1 - r0) * N * 4, cudaMemcpyDeviceToHost, P.sd));
+            CK(cudaEventRecord(Z.evd[par][s], P.sd));
+            r0 = r1;
+        }
+        zrec[K.zc][c].store(sq, std::memory_order_release);
+        Z.py = y;
+        Z.pC = C;
+        Z.ppar = par;
+        Z.psq = sq;
+        Z.want = true;
+    }
+    void zx_recv(Card& K, int id) {
+        PFB& P = K.P;
+        ZCtx& Z = K.Z[id];
+        if (!Z.want) return;
+        Z.want = false;
+        const int c = K.c, ns = xsplit, par = Z.ppar, C = Z.pC;
+        while (zrec[id][1 - c].load(std::memory_order_acquire) < Z.psq) std::this_thread::yield();
+        ZCtx& O = cards[1 - c].Z[id];
+        CK(cudaEventRecord(Z.evb, K.st));
+        CK(cudaStreamWaitEvent(P.sh, Z.evb, 0));
+        for (int s = 0, r0 = 0; s < ns; ++s) {
+            const int r1 = C * (s + 1) / ns;
+            CK(cudaStreamWaitEvent(P.sh, O.evd[par][s], 0));
+            if (r1 > r0)
+                CK(cudaMemcpyAsync(P.tmp + (size_t) r0 * N, O.hbuf[par] + (size_t) r0 * N, (size_t) (r1 - r0) * N * 4, cudaMemcpyHostToDevice, P.sh));
+            r0 = r1;
+        }
+        CK(cudaEventRecord(Z.evh, P.sh));
+    }
+    void zx_add(Card& K) {
+        PFB& P = K.P;
+        ZCtx& Z = K.Z[K.zc];
+        zx_recv(K, K.zc);   // still to order only when no other chunk's step came in between
+        CK(cudaStreamWaitEvent(K.st, Z.evh, 0));
+        CK(cudaStreamWaitEvent(K.st, Z.evd[Z.ppar][xsplit - 1], 0));   // our own slices are out before the sum overwrites y
+        const size_t n = (size_t) Z.pC * N;
+        k_add_ord<<<(unsigned) ((n + 255) / 256), 256, 0, K.st>>>(Z.py, P.tmp, n, K.c);
+        Z.py = nullptr;
+        zx_recv(K, (K.zc + 1) % K.zn);   // the chunk whose sum comes next: its part comes back under this step
     }
     void moe_comb(Card& K, const LW& L, int r0, int r1) {   // p19d: rows r0 .. r1 - 1 of k_moe_comb
         PFB& P = K.P;
@@ -2666,6 +3058,20 @@ struct Engine {
         }
     }
 
+    // p50: k_fp4_gemm5 over the tiles [0, nt) of P.tiles; with INK2_G6 the first n64 (the 64-token tiles) by k_fp4_g6 (the same sums)
+    template <typename WT, typename ETT>
+    void fp4_gemm_pf(Card& K, int nt, WT W, size_t es, int rows, int cols, const float* x, int ldx, float* y, int ldy, ETT ET) {
+        PFB& P = K.P;
+        int n64 = 0;
+        if (g6 == 32 || g6 == 16)
+            while (n64 < nt && P.h_tiles[n64].nk > 32) ++n64;
+        if (n64 > 0) {
+            if (g6 == 16) k_fp4_g6<16, 2><<<dim3(rows / F4M, n64), 128, 0, K.st>>>(W, es, rows, cols, P.tiles, x, ldx, y, ldy, ET);
+            else k_fp4_g6<32, 1><<<dim3(rows / F4M, n64), 128, 0, K.st>>>(W, es, rows, cols, P.tiles, x, ldx, y, ldy, ET);
+        }
+        if (nt > n64)
+            k_fp4_gemm5<<<dim3(rows / F4M, nt - n64), 256, 0, K.st>>>(W, es, rows, cols, P.tiles + n64, x, ldx, y, ldy, tile_s, ET);
+    }
     void experts_pf(Card& K, const LW& L, int C, bool comb = true, int lp = -1) {   // p19d: comb false = without the last k_moe_comb (xch_pf2 makes it); p47: lp = the physical layer, for INK2_ROUTLOG
         PFB& P = K.P;
         const int n = C * TOPK;
@@ -2715,10 +3121,9 @@ struct Engine {
         if (L.fp4 && !pf_deq && gemm5 && (!ilv || L.gu_kind == 2) && !gemm2) {   // p19b: the tile list from the counts the host has already
             const int nt = fp4_tiles(P.h_offs.data(), P.h_tiles.data());
             CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
-            k_fp4_gemm5<<<dim3(gu_rows / F4M, nt), 256, 0, K.st>>>(L.gu, gu_rows * (N / 64) * 36, (int) gu_rows, N, P.tiles, P.Xg, N, P.GU, (int) gu_rows, tile_s,
-                                                                    L.gu_t);
+            fp4_gemm_pf(K, nt, L.gu, gu_rows * (N / 64) * 36, (int) gu_rows, N, P.Xg, N, P.GU, (int) gu_rows, L.gu_t);   // p50
             k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.gu_s, situ_b, situ_lb);
-            k_fp4_gemm5<<<dim3(N / F4M, nt), 256, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, P.tiles, P.HH, FF_C, P.EY, N, tile_s, L.dn_t);
+            fp4_gemm_pf(K, nt, L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, P.HH, FF_C, P.EY, N, L.dn_t);   // p50
             if (comb) moe_comb(K, L, 0, C);
             return;
         }
@@ -2868,11 +3273,15 @@ struct Engine {
             if (!down) k_situ_s<<<(n * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, n, P.rowexp, L.fp4 ? L.gu_s : nullptr, situ_b, situ_lb);
         }
     }
-    void layer_pf(Card& K, int p, int slot, bool loop, int p0, int C) {
+    // zip (INK2_PF_ZIP): part -1 = the whole layer; 0 = up to the attention's exchange on its way, 1 = from its sum to the
+    // experts' exchange on its way, 2 = from that sum to the layer's end
+    void layer_pf(Card& K, int p, int slot, bool loop, int p0, int C, int part = -1) {
         tp::beg(K.st, tp::T_PF_PROJ);   // p37: mixes, controllers, norms, the qkv projections
         const LW& L = K.L[p];
         PFB& P = K.P;
         const size_t CN = (size_t) C * N;
+        auto rmsC = [&](const float* x, const float* w, float* y) { k_rms<<<C, 256, 0, K.st>>>(x, N, w, y, N, N, eps); };
+        if (part <= 0) {
         const float* xin[3] = {P.cur, P.cur, P.cur};
         if (L.attn_rq) {
             mix(K, states_pf(K, P.cur), L.attn_rq, L.nrq, P.X3, C);
@@ -2883,14 +3292,17 @@ struct Engine {
             S.p[0] = P.bankS;
             S.p[1] = P.bankO;
             S.n = 2;
-            mix(K, S, L.msg_q, 4, P.MS, C);
+            // zip: a later chunk's messages go to the experts' scratch (free here; chunk 0's are in P.MS as ever) and the
+            // fourth, which is read after the attention's exchange, from there to the chunk's own ms3
+            float* MS = part >= 0 && K.zc > 0 ? P.Xg : P.MS;
+            mix(K, S, L.msg_q, 4, MS, C);
             for (int j = 0; j < 3; ++j) {
-                control_pf(K, L, j, xin[j], P.MS + j * CN, P.XC[j], C);
+                control_pf(K, L, j, xin[j], MS + j * CN, P.XC[j], C);
                 xin[j] = P.XC[j];
             }
+            if (MS != P.MS) CK(cudaMemcpyAsync(K.Z[K.zc].ms3, MS + 3 * CN, CN * 4, cudaMemcpyDeviceToDevice, K.st));
         }
         const float *nq, *nk, *nv;
-        auto rmsC = [&](const float* x, const float* w, float* y) { k_rms<<<C, 256, 0, K.st>>>(x, N, w, y, N, N, eps); };
         if (!L.full && !loop) {
             rmsC(xin[0], L.attn_norm, P.NQ);
             nq = nk = nv = P.NQ;
@@ -2955,12 +3367,19 @@ struct Engine {
         attn_pf(K, L, slot, p0, C);
         deq8(K, L.wo, P.Wo);
         tp::end(K.st); tp::beg(K.st, tp::T_PF_O);   // p37
+        if (part == 0) {   // zip: xch_pf2's slices, the sum at the chunk's next step
+            zx_start(K, P.ab, C, [&](int r0, int r1) { sgemm(K, P.Wo, N, QC, P.ao + (size_t) r0 * QC, QC, P.ab + (size_t) r0 * N, N, r1 - r0); });
+            return;
+        }
         if (xsplit > 1) {   // p19d
             xch_pf2(K, P.ab, C, [&](int r0, int r1) { sgemm(K, P.Wo, N, QC, P.ao + (size_t) r0 * QC, QC, P.ab + (size_t) r0 * N, N, r1 - r0); });
         } else {
             sgemm(K, P.Wo, N, QC, P.ao, QC, P.ab, N, C);
             xch_pf(K, P.ab, CN);
         }
+        }   // part <= 0
+        if (part == 1) zx_add(K);
+        if (part < 0 || part == 1) {
         conv_pf(K, P.ab, N, K.sa[slot], L.a_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), P.A, C);
         const int ip = slot < NPHYS ? slot : LS + (slot - NPHYS) % NCORE;
         if (ip % BLK == 0) {
@@ -2973,23 +3392,108 @@ struct Engine {
         mix(K, states_pf(K, P.cur), L.ffn_rq, 1, P.F, C);
         const float* f = P.F;
         if (loop) {
-            control_pf(K, L, 3, P.F, P.MS + 3 * CN, P.F2, C);
+            control_pf(K, L, 3, P.F, part == 1 && K.zc > 0 ? K.Z[K.zc].ms3 : P.MS + 3 * CN, P.F2, C);
             f = P.F2;
         }
         rmsC(f, L.ffn_norm, P.FN);
         sgemm(K, L.gate_inp, NE, N, P.FN, N, P.lg, NE, C);
         k_route<<<C, NE, 0, K.st>>>(P.lg, L.probs_b, wscale, P.topi, P.topw);
+        if (part == 1) {   // zip
+            experts_pf(K, L, C, false, p);
+            zx_start(K, P.MO, C, [&](int r0, int r1) { moe_comb(K, L, r0, r1); });
+            return;
+        }
         experts_pf(K, L, C, xsplit <= 1, p);   // p47: p = the physical layer, so the histogram cell matches place_experts' lp
         if (xsplit > 1)   // p19d
             xch_pf2(K, P.MO, C, [&](int r0, int r1) { moe_comb(K, L, r0, r1); });
         else
             xch_pf(K, P.MO, CN);
+        }   // part < 0 || part == 1
+        if (part == 2) zx_add(K);
         conv_pf(K, P.MO, N, K.sf[slot], L.f_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), P.F2, C);
         k_add<<<(unsigned) ((CN + 255) / 256), 256, 0, K.st>>>(P.cur, P.cur, P.F2, CN);
         tp::end(K.st);   // p37: pf.moe runs to the layer's end
         if (ds_on && ds_feat_slot(slot) >= 0) ds_feat(K, K.D.pfeat, P.cur, ds_feat_slot(slot), C);   // p6
     }
     // a chunk of C tokens at positions p0.. through both cards; the last row's logits into h_logits when last
+    // zip (INK2_PF_ZIP): pf_card's work for consecutive chunks at once, in steps that end where an exchange is on its way: the
+    // first chunk's step, the next chunk's same step, ... then everyone's next step. A later chunk's layer k comes after the
+    // earlier chunks' layer k (their cache rows and convolution states), and each chunk's own steps keep pf_card's order, so
+    // every value is the one pf_card gives chunk after chunk
+    struct PfRun { int C, p0; bool last; int nprel; const float* hx0; const int* hpos; const float* htau; const char* hraw; };
+    static constexpr int NLAY = LS + NPASS * NCORE + (NPHYS - LE);   // a chunk's layers in order (= NSLOT)
+    static void pf_layer_of(int k, int& p, int& slot, bool& loop) {
+        if (k < LS) {
+            p = slot = k;
+            loop = false;
+        } else if (k < LS + NPASS * NCORE) {
+            const int pass = (k - LS) / NCORE, ip = LS + (k - LS) % NCORE;
+            p = ip;
+            slot = pass == 0 ? ip : NPHYS + (pass - 1) * NCORE + (ip - LS);
+            loop = pass > 0;
+        } else {
+            p = slot = LE + (k - LS - NPASS * NCORE);
+            loop = false;
+        }
+    }
+    void pf_step(int c, PfRun& R, int i) {   // step i of 0 .. 2 NLAY
+        Card& K = cards[c];
+        PFB& P = K.P;
+        const int C = R.C;
+        const size_t CN = (size_t) C * N;
+        int p, slot;
+        bool loop;
+        if (i % 2 == 1) {
+            pf_layer_of(i / 2, p, slot, loop);
+            layer_pf(K, p, slot, loop, R.p0, C, 1);
+            return;
+        }
+        if (i == 0) {   // pf_card's start
+            zx_recv(K, (K.zc + 1) % K.zn);
+            CK(cudaMemcpyAsync(P.x0, R.hx0, (size_t) C * N * 4, cudaMemcpyHostToDevice, K.st));
+            CK(cudaMemcpyAsync(P.pos, R.hpos, C * 4, cudaMemcpyHostToDevice, K.st));
+            CK(cudaMemcpyAsync(P.tau, R.htau, C * 4, cudaMemcpyHostToDevice, K.st));
+            k_rms<<<C, 256, 0, K.st>>>(P.x0, N, K.tok_norm, P.cur, N, N, eps);
+            raw_rows(K, P.x0, P.cur, C, R.hraw);
+            K.nb = 0;
+        } else {
+            pf_layer_of(i / 2 - 1, p, slot, loop);
+            layer_pf(K, p, slot, loop, R.p0, C, 2);
+        }
+        const int k = i / 2;
+        if (k == NLAY) {
+            pf_tail(c, C, R.p0, R.last);
+            return;
+        }
+        if (k == LS) {   // pf_card's copies between the layers
+            CK(cudaMemcpyAsync(P.prel, P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
+            R.nprel = K.nb;
+        } else if (k > LS && k < LS + NPASS * NCORE && (k - LS) % NCORE == 0) {
+            CK(cudaMemcpyAsync(P.bankS, P.B[R.nprel + 1], CN * 4, cudaMemcpyDeviceToDevice, K.st));
+            CK(cudaMemcpyAsync(P.bankO, P.cur, CN * 4, cudaMemcpyDeviceToDevice, K.st));
+            CK(cudaMemcpyAsync(P.cur, P.prel, CN * 4, cudaMemcpyDeviceToDevice, K.st));
+            K.nb = R.nprel;
+        }
+        pf_layer_of(k, p, slot, loop);
+        layer_pf(K, p, slot, loop, R.p0, C, 0);
+    }
+    void pf_multi(int c, int n, const int* Cs, int p0, bool last) {   // n chunks of Cs[j] tokens from position p0 on
+        Card& K = cards[c];
+        CK(cudaSetDevice(K.dev));
+        PfRun R[Card::ZMAX];
+        K.zn = n;
+        for (int j = 0, p = p0; j < n; p += Cs[j], ++j)
+            R[j] = PfRun{Cs[j], p, last && j == n - 1, 0, j ? h_x0z[j] : h_x0, j ? h_posz[j] : h_pos, j ? h_tauz[j] : h_tau,
+                         j ? h_rawz[j].data() : nullptr};
+        for (int i = 0; i <= 2 * NLAY; ++i)
+            for (int j = 0; j < n; ++j) {
+                zip_load(K, j);
+                pf_step(c, R[j], i);
+                zip_save(K);
+            }
+        zip_load(K, 0);
+        CK(cudaStreamSynchronize(K.st));
+    }
     void pf_card(int c, int C, int p0, bool last) {
         Card& K = cards[c];
         PFB& P = K.P;
@@ -3016,11 +3520,28 @@ struct Engine {
             for (int ip = LS; ip < LE; ++ip) layer_pf(K, ip, pass == 0 ? ip : NPHYS + (pass - 1) * NCORE + (ip - LS), pass > 0, p0, C);
         }
         for (int p = LE; p < NPHYS; ++p) layer_pf(K, p, p, false, p0, C);
+        pf_tail(c, C, p0, last);
+        CK(cudaStreamSynchronize(K.st));
+    }
+    void pf_tail(int c, int C, int p0, bool last) {   // zip: pf_card's end as a function of its own (a chunk's last step too)
+        Card& K = cards[c];
+        PFB& P = K.P;
         if (ds_on) {   // p6: every row's final hidden, then the drafter's caches
             mix(K, states_pf(K, P.cur), K.out_rq, 1, P.F, C);
             k_rms<<<C, 256, 0, K.st>>>(P.F, N, K.out_norm, P.F2, N, N, eps);
             ds_feat(K, K.D.pfeat, P.F2, 3, C);
             ds_ingest(K, K.D.pfeat, K.D.pfrnn, K.D.pcbuf, K.D.pkb, K.D.pvb, P.pos, C, true);
+            if (fdump && c == 0) {   // p43: [C][4][N] as f16 to the dump file
+                const size_t nv = (size_t) C * 4 * N;
+                if (!fd_dev) {
+                    CK(cudaMalloc((void**) &fd_dev, (size_t) pfc * 4 * N * 2));
+                    CK(cudaHostAlloc((void**) &fd_host, (size_t) pfc * 4 * N * 2, cudaHostAllocPortable));
+                }
+                k_f2h43<<<(unsigned) ((nv + 255) / 256), 256, 0, K.st>>>(K.D.pfeat, fd_dev, nv);
+                CK(cudaMemcpyAsync(fd_host, fd_dev, nv * 2, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaStreamSynchronize(K.st));
+                if (std::fwrite(fd_host, 2, nv, fdump) != nv) throw std::runtime_error("featdump: short write");
+            }
         }
         if (last) {   // the last row only: the depth mix, the norm and the head
             States S{};
@@ -3035,7 +3556,6 @@ struct Engine {
             k_softcap_g<<<(NV_C + 255) / 256, 256, 0, K.st>>>(K.logits, NV_C, 1, softcap, s_invT, s_seed, p0 + C, c * NV_C);   // p36
             CK(cudaMemcpyAsync(h_logits + (size_t) c * NV_C, K.logits, (size_t) NV_C * 4, cudaMemcpyDeviceToHost, K.st));
         }
-        CK(cudaStreamSynchronize(K.st));
     }
 
     // T tokens at positions n_past.. through both cards; logits of the last row (or of all rows) into h_logits
@@ -3058,6 +3578,9 @@ struct Engine {
         } else {
             forward_body(c, T, nparts, all_rows);
         }
+        if (dev_amax && want_logits)   // p47
+            CK(cudaMemcpy2DAsync(h_logits + (size_t) c * NV_C, (size_t) NV * 4, K.logits, (size_t) NV_C * 4, (size_t) NV_C * 4,
+                                 all_rows ? T : 1, cudaMemcpyDeviceToHost, K.st));
         CK(cudaStreamSynchronize(K.st));
     }
     void forward_body(int c, int T, int nparts, bool all_rows) {
@@ -3099,8 +3622,16 @@ struct Engine {
         else if (fuse && !stare && !dumping) gemv8_t1T(K, K.out, K.hx + (size_t) r0 * N, N, segs1(NV_C, K.logits), nr);   // p6c
         else gemv8(K, K.out, K.hx + (size_t) r0 * N, N, K.logits, NV_C, nr);
         k_softcap_g<<<(nr * NV_C + 255) / 256, 256, 0, K.st>>>(K.logits, NV_C, nr, softcap, s_invT, s_seed, n_past + r0 + 1, c * NV_C);   // p36
+        if (dev_amax) {   // p47: the rows' argmax here; the full rows (want_logits) are copied by forward_card, outside a graph
+            const int valid = std::min(NV_C, NVU - c * NV_C);
+            for (int r = 0; r < nr; ++r)
+                k_argmax_n<<<1, 1024, 0, K.st>>>(K.logits + (size_t) r * NV_C, valid, K.amv_r + r, K.ami_r + r);
+            CK(cudaMemcpyAsync(h_amv2 + (size_t) c * MAXT, K.amv_r, nr * 4, cudaMemcpyDeviceToHost, K.st));
+            CK(cudaMemcpyAsync(h_ami2 + (size_t) c * MAXT, K.ami_r, nr * 4, cudaMemcpyDeviceToHost, K.st));
+        } else {
         CK(cudaMemcpy2DAsync(h_logits + (size_t) c * NV_C, (size_t) NV * 4, K.logits, (size_t) NV_C * 4, (size_t) NV_C * 4, nr,
                              cudaMemcpyDeviceToHost, K.st));
+        }
     }
     // p17: pictures. A request's image rows (ink2_vis: mtmd's projector output, n_embd f32 a row) and where they go: token ids
     // from IMG_BASE name rows (img_map: first id, rows, offset into img_rows); the server makes the ids from the picture's
@@ -3110,7 +3641,8 @@ struct Engine {
     std::vector<float> img_rows;
     std::vector<std::array<int, 3>> img_map;
     std::vector<char> h_raw = std::vector<char>((size_t) 1 << 16, 0);   // rows of a window or a reading chunk
-    void raw_rows(Card& K, const float* x0, float* cur, int T) {
+    void raw_rows(Card& K, const float* x0, float* cur, int T, const char* raw = nullptr) {   // zip: raw = a later chunk's marks
+        const char* h_raw = raw ? raw : this->h_raw.data();
         for (int t = 0; t < T;) {
             if (!h_raw[t]) { ++t; continue; }
             int e = t;
@@ -3163,8 +3695,18 @@ struct Engine {
             }
         }
         int T = 0;
+        bool dropped = false;   // p63
         for (int i = 0; i < n; i += T) {
-            if (!all_rows && n - i >= pf_min) {   // p3: the reading path, chunks of up to pfc
+            if (!all_rows && (n - i >= pf_min || force_pf)) {   // p3: the reading path, chunks of up to pfc (p43: always while dumping)
+                if (share1c && !dropped) {   // p63: the cache's slots in the reading path's buffers are emptied first
+                    dropped = true;
+                    Card& K = cards[0];
+                    CK(cudaSetDevice(K.dev));
+                    CK(cudaStreamSynchronize(K.st));   // the staging copies (their own stream) overwrite slots only after the last write read them
+                    for (int lp = 0; lp < NPHYS; ++lp)
+                        if (K.L[lp].ec.S > K.L[lp].ec.S0)
+                            k_cache_drop<<<1, 64, 0, K.st>>>(K.L[lp].ec, (const uint8_t**) K.L[lp].gu_t, (const uint8_t**) K.L[lp].dn_t);
+                }
                 T = std::min(pfc, n - i);
                 if (n_past + T > ctx) throw std::runtime_error("context full");
                 for (int t = 0; t < T; ++t) {
@@ -3175,6 +3717,35 @@ struct Engine {
                 }
                 const bool last = i + T >= n;
                 const int p0 = n_past;
+                int Cs[Card::ZMAX] = {T}, nz = 1, tot = T;   // zip: the next chunks, as this loop would cut them
+                while (nz < zip && Cs[nz - 1] == pfc && n - i - tot >= pf_min) {
+                    const int Tz = std::min(pfc, n - i - tot);
+                    if (n_past + tot + Tz > ctx) break;   // the loop throws "context full" when it comes to this chunk, as ever
+                    bool ok = true;
+                    std::swap(h_x0, h_x0z[nz]);   // embed() writes h_x0
+                    try {
+                        for (int t = 0; t < Tz; ++t) {
+                            h_rawz[nz][t] = embed(t, ids[i + tot + t]);
+                            const int P = n_past + tot + t;
+                            h_posz[nz][t] = P;
+                            h_tauz[nz][t] = logf(fmaxf(((float) P + 1.0f) * (1.0f / log_floor), 1.0f)) * log_alpha + 1.0f;
+                        }
+                    } catch (const std::exception&) {
+                        ok = false;   // a token embed() refuses: the loop meets it again when it comes to this chunk
+                    }
+                    std::swap(h_x0, h_x0z[nz]);
+                    if (!ok) break;
+                    Cs[nz++] = Tz;
+                    tot += Tz;
+                }
+                if (nz > 1) {
+                    const bool lastz = i + tot >= n;
+                    both([&](int c) { pf_multi(c, nz, Cs, p0, lastz); });
+                    T = tot;
+                    n_past += T;
+                    processed.insert(processed.end(), ids + i, ids + i + T);
+                    continue;
+                }
                 both([&](int c) { pf_card(c, T, p0, last); });
                 n_past += T;
                 processed.insert(processed.end(), ids + i, ids + i + T);
@@ -3266,6 +3837,14 @@ struct Engine {
                 rows(K.D.vc[il], W, rg, (size_t) NKVD * 2);
             }
         CK(cudaStreamSynchronize(K.st));
+    }
+    // p55: one spare checkpoint buffer in ck_pool, made while the engine waits (at start and after a reply), not before a first token
+    void ck_spare() {
+        if (!ckspare || !ck_on || ck_max <= 0 || !ck_pool.empty() || ck_made >= ck_max) return;
+        Ckpt cp;
+        for (int c = 0; c < NC; ++c) CK(cudaHostAlloc((void**) &cp.buf[c], ck_bytes(), cudaHostAllocPortable));
+        ++ck_made;
+        ck_pool.push_back(cp);
     }
     // a checkpoint of the state now (n_past tokens). With no free buffer the closest pair gives up its later one (never the newest)
     void ck_take() {
@@ -3472,10 +4051,10 @@ struct Engine {
         });
         feed(win, T, true);
         int right = 0;
-        while (right + 1 < T && argmax(h_logits + (size_t) right * NV) == win[right + 1]) ++right;
-        out_next = argmax(h_logits + (size_t) right * NV);
+        while (right + 1 < T && amax_row(right) == win[right + 1]) ++right;
+        out_next = amax_row(right);
         const int keep = right + 1;
-        if (ds_on)   // p6: the drafter's context is the last kept row's f_rnn (the rejected rows' caches are rewritten later)
+        if (ds_on && !dev_amax)   // p6: the drafter's context is the last kept row's f_rnn (the rejected rows' caches are rewritten later)
             both([&](int c) {
                 Card& K = cards[c];
                 CK(cudaSetDevice(K.dev));
@@ -3485,6 +4064,8 @@ struct Engine {
         both([&](int c) {
             Card& K = cards[c];
             CK(cudaSetDevice(K.dev));
+            if (ds_on && dev_amax)   // p47: the same copy, in the closing call (one sync instead of two)
+                CK(cudaMemcpyAsync(K.D.ctxv, K.D.frnn + (size_t) right * N, N * 4, cudaMemcpyDeviceToDevice, K.st));
             K.keep_hist = false;
             if (keep < T) {
                 const size_t n = (size_t) NSLOT * SLOTST;
@@ -3501,6 +4082,12 @@ struct Engine {
         for (int i = 1; i < NVU; ++i)
             if (l[i] > l[b]) b = i;
         return b;
+    }
+    // p47: row r's token: from the cards' argmax (card 0's ids are the smaller: it wins a tie) or from the copied logits
+    int amax_row(int r) const {
+        if (!dev_amax || want_logits) return argmax(h_logits + (size_t) r * NV);
+        const float v0 = h_amv2[r], v1 = NC > 1 ? h_amv2[MAXT + r] : -INFINITY;
+        return (NC == 1 || v0 >= v1) ? h_ami2[r] : h_ami2[MAXT + r] + NV_C;
     }
 };
 
@@ -3591,6 +4178,7 @@ static unsigned long long fnv_row(unsigned long long h, const float* row) {
 static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::vector<int>& stop, int eos, int lookup = 0, int mtp = 0,
                     const std::function<bool(const int*, int)>* on_out = nullptr, const std::vector<int>* hints = nullptr) {
     Gen g;
+    e.want_logits = true;   // p47
     size_t sent = 0;
     auto flush = [&]() {
         if (!on_out || sent == g.out.size()) return true;
@@ -3689,6 +4277,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
     }
     const double t1 = now_s();
     int next = Engine::argmax(e.h_logits);
+    e.want_logits = !e.dev_amax || g_lhall;   // p47
     auto ends = [&](int t) { return t == eos || std::find(stop.begin(), stop.end(), t) != stop.end(); };
     int dcur = std::min(lookup, 4), cool = 0;   // p5a: the draft length follows the last window; after a miss no drafts for a while
     static const int ng_min = getenv("INK2_NG_MIN") ? atoi(getenv("INK2_NG_MIN")) : 6;   // p7: n-gram match that beats the drafter
@@ -3706,6 +4295,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
             if (mtp > 0 && ml < ng_min) d.clear();
         }
         bool mtpd = false;
+        const int p43_at = e.n_past;   // p43: the anchor's position
         if (d.empty() && mtp > 0) {   // p6: the DSpark drafter
             mtpd = true;
             const double td = now_s();
@@ -3717,7 +4307,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         if ((int) d.size() > e.ctx - e.n_past - 1) d.resize(std::max(0, e.ctx - e.n_past - 1));
         if (d.empty()) {
             e.feed(&next, 1, false);
-            next = Engine::argmax(e.h_logits);
+            next = e.amax_row(0);   // p47 (= Engine::argmax(e.h_logits) without INK2_AMAX)
             if (g_lhall) g.lh2 = fnv_row(g.lh2, e.h_logits);
             continue;
         }
@@ -3730,6 +4320,15 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
             for (int i = 0; i <= right; ++i) g.lh2 = fnv_row(g.lh2, e.h_logits + (size_t) i * NV);
         g.verify_s += now_s() - tv;
         ++g.rounds;
+        if (mtpd) {   // p43: INK2_DS_LOG
+            static std::FILE* dsl = getenv("INK2_DS_LOG") ? std::fopen(getenv("INK2_DS_LOG"), "a") : nullptr;
+            if (dsl) {
+                std::fprintf(dsl, "%d %d :", p43_at, win[0]);
+                for (int t : d) std::fprintf(dsl, " %d", t);
+                std::fprintf(dsl, " : %d\n", right);
+                std::fflush(dsl);
+            }
+        }
         g.drafted += (int) d.size();
         g.accepted += right;
         if (lookup > 0 && !mtpd) {   // the n-gram draft length follows the last n-gram window (p7: not the drafter's)
@@ -3747,6 +4346,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         next = nn;
     }
     g.write_s = now_s() - t1;
+    e.want_logits = true;   // p47
     return g;
 }
 
@@ -3761,6 +4361,7 @@ static int serve(Engine& e, const std::string& path, int eos) {
         return 1;
     }
     std::fprintf(stderr, "ink2_v1: posluša na %s\n", path.c_str());
+    e.ck_spare();   // p55
     for (;;) {
         const int c = accept(s, nullptr, nullptr);
         if (c < 0) continue;
@@ -3801,6 +4402,32 @@ static int serve(Engine& e, const std::string& path, int eos) {
                 }
             }
             if (tok.empty()) throw std::runtime_error("no tokens");
+            if (!json_str(req, "featdump").empty()) {   // p43: every row's drafter features from position 0, nothing kept after
+                if (!e.ds_on) throw std::runtime_error("featdump: no drafter loaded");
+                if ((long long) tok.size() > e.ctx) throw std::runtime_error("featdump: longer than the context");
+                const std::string path = json_str(req, "featdump");
+                e.reset();
+                while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
+                e.fdump = std::fopen(path.c_str(), "wb");
+                if (!e.fdump) throw std::runtime_error("featdump: cannot write " + path);
+                e.force_pf = true;
+                try {
+                    e.feed(tok.data(), (int) tok.size(), false);
+                } catch (...) {
+                    e.force_pf = false;
+                    std::fclose(e.fdump);
+                    e.fdump = nullptr;
+                    throw;
+                }
+                e.force_pf = false;
+                std::fclose(e.fdump);
+                e.fdump = nullptr;
+                e.reset();
+                rep = "{\"featdump\": " + std::to_string(tok.size()) + "}\n";
+                (void) !write(c, rep.data(), rep.size());
+                close(c);
+                continue;
+            }
             const int max = (int) std::min<long long>(json_int(req, "max", 256), std::max<long long>(1, (long long) e.ctx - (long long) tok.size()));
             // p15: "stream": 1 sends {"t": [ids]} lines as the tokens come; a failed write (the client left) stops the generation
             const std::function<bool(const int*, int)> out_line = [&](const int* t, int n) {
@@ -3848,6 +4475,7 @@ static int serve(Engine& e, const std::string& path, int eos) {
         }
         (void) !write(c, rep.data(), rep.size());
         close(c);
+        e.ck_spare();   // p55: the client has its reply
     }
     close(s);
     unlink(path.c_str());

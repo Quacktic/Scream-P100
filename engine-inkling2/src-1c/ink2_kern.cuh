@@ -484,6 +484,162 @@ __global__ void __launch_bounds__(128) k_attn_comb(const float* part, int nparts
     out[o] = y * sigm(gate[o]);
 }
 
+// p57: k_attn_comb's numbers bit for bit (INK2_COMB2): the max over the parts by the block (exact in any order), each part's weight
+// once (the same expf of the same value) in shared memory a chunk of parts at a time, then the same sums in part order
+__global__ void __launch_bounds__(128) k_attn_comb2(const float* part, int nparts, const float* gate, float* out, int rot) {
+    constexpr int CH = 1024;
+    __shared__ float sh[HD];
+    __shared__ float fw[CH], lw[CH], red[4];
+    const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const float* p = part + ((size_t) t * NH_C + h) * nparts * (HD + 2);
+    float m = 0.0f;   // the sink, as k_attn_comb's start
+    for (int i = tid; i < nparts; i += 128) m = fmaxf(m, p[(size_t) i * (HD + 2)]);
+    m = warp_max(m);
+    if ((tid & 31) == 0) red[tid >> 5] = m;
+    __syncthreads();
+    const float M = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    float L = expf(0.0f - M), acc = 0.0f;
+    for (int c0 = 0; c0 < nparts; c0 += CH) {
+        const int n = min(CH, nparts - c0);
+        __syncthreads();   // the previous chunk's weights are used up
+        for (int i = tid; i < n; i += 128) {
+            const float* pi = p + (size_t) (c0 + i) * (HD + 2);
+            const float l = pi[1];
+            lw[i] = l;
+            fw[i] = l == 0.0f ? 0.0f : expf(pi[0] - M);
+        }
+        __syncthreads();
+        const float* pd = p + (size_t) c0 * (HD + 2) + 2 + tid;
+#pragma unroll 8
+        for (int i = 0; i < n; ++i) {
+            const float l = lw[i];
+            if (l == 0.0f) continue;
+            const float f = fw[i];
+            L += l * f;
+            acc += pd[(size_t) i * (HD + 2)] * f;
+        }
+    }
+    const size_t o = ((size_t) t * NH_C + h) * HD + threadIdx.x;
+    float y = acc / L;
+    if (rot) y = fwht128(y, sh);
+    out[o] = y * sigm(gate[o]);
+}
+
+// p59: k_attn_comb2's numbers with S blocks of 128 / S threads a (row, head) (INK2_COMB2=3, T <= 2): block b of head b / S does
+// dimensions (b % S) * 128 / S ..., a thread a dimension, each block the same max and weights, the values U parts ahead in
+// registers; acc / L to out, then k_attn_comb4b the FWHT (rot) and the gate in place
+template <int S, int U>
+__global__ void __launch_bounds__(128 / S) k_attn_comb4(const float* part, int nparts, float* out) {
+    constexpr int NT = 128 / S, CH = 1024;
+    __shared__ float fw[CH], lw[CH], red[NT / 32 > 0 ? NT / 32 : 1];
+    const int t = blockIdx.y, h = blockIdx.x / S, d = (blockIdx.x % S) * NT + threadIdx.x, tid = threadIdx.x;
+    const float* p = part + ((size_t) t * NH_C + h) * nparts * (HD + 2);
+    float m = 0.0f;   // the sink, as k_attn_comb's start
+    for (int i = tid; i < nparts; i += NT) m = fmaxf(m, p[(size_t) i * (HD + 2)]);
+    m = warp_max(m);
+    if (NT > 32) {
+        if ((tid & 31) == 0) red[tid >> 5] = m;
+        __syncthreads();
+        m = red[0];
+        for (int w = 1; w < NT / 32; ++w) m = fmaxf(m, red[w]);
+    }
+    const float M = m;
+    float L = expf(0.0f - M), acc = 0.0f;
+    for (int c0 = 0; c0 < nparts; c0 += CH) {
+        const int n = min(CH, nparts - c0);
+        __syncthreads();   // the previous chunk's weights are used up
+        for (int i = tid; i < n; i += NT) {
+            const float* pi = p + (size_t) (c0 + i) * (HD + 2);
+            const float l = pi[1];
+            lw[i] = l;
+            fw[i] = l == 0.0f ? 0.0f : expf(pi[0] - M);
+        }
+        __syncthreads();
+        const float* pd = p + (size_t) c0 * (HD + 2) + 2 + d;
+        int i = 0;
+        for (; i + U <= n; i += U) {
+            float vv[U];
+#pragma unroll
+            for (int j = 0; j < U; ++j) vv[j] = __ldg(pd + (size_t) (i + j) * (HD + 2));
+#pragma unroll
+            for (int j = 0; j < U; ++j) {
+                const float l = lw[i + j];
+                if (l == 0.0f) continue;
+                const float f = fw[i + j];
+                L += l * f;
+                acc += vv[j] * f;
+            }
+        }
+        for (; i < n; ++i) {
+            const float l = lw[i];
+            if (l == 0.0f) continue;
+            const float f = fw[i];
+            L += l * f;
+            acc += pd[(size_t) i * (HD + 2)] * f;
+        }
+    }
+    out[((size_t) t * NH_C + h) * HD + d] = acc / L;
+}
+__global__ void __launch_bounds__(128) k_attn_comb4b(const float* gate, float* out, int rot) {
+    __shared__ float sh[HD];
+    const size_t o = ((size_t) blockIdx.y * NH_C + blockIdx.x) * HD + threadIdx.x;
+    float y = out[o];
+    if (rot) y = fwht128(y, sh);
+    out[o] = y * sigm(gate[o]);
+}
+// p59: k_attn_comb2 with the values 16 parts ahead in registers (INK2_COMB2=3, T >= 3), the FWHT and the gate in the same kernel
+__global__ void __launch_bounds__(128) k_attn_comb5(const float* part, int nparts, const float* gate, float* out, int rot) {
+    constexpr int CH = 1024, U = 16;
+    __shared__ float sh[HD];
+    __shared__ float fw[CH], lw[CH], red[4];
+    const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const float* p = part + ((size_t) t * NH_C + h) * nparts * (HD + 2);
+    float m = 0.0f;   // the sink, as k_attn_comb's start
+    for (int i = tid; i < nparts; i += 128) m = fmaxf(m, p[(size_t) i * (HD + 2)]);
+    m = warp_max(m);
+    if ((tid & 31) == 0) red[tid >> 5] = m;
+    __syncthreads();
+    const float M = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    float L = expf(0.0f - M), acc = 0.0f;
+    for (int c0 = 0; c0 < nparts; c0 += CH) {
+        const int n = min(CH, nparts - c0);
+        __syncthreads();   // the previous chunk's weights are used up
+        for (int i = tid; i < n; i += 128) {
+            const float* pi = p + (size_t) (c0 + i) * (HD + 2);
+            const float l = pi[1];
+            lw[i] = l;
+            fw[i] = l == 0.0f ? 0.0f : expf(pi[0] - M);
+        }
+        __syncthreads();
+        const float* pd = p + (size_t) c0 * (HD + 2) + 2 + tid;
+        int i = 0;
+        for (; i + U <= n; i += U) {
+            float vv[U];
+#pragma unroll
+            for (int j = 0; j < U; ++j) vv[j] = __ldg(pd + (size_t) (i + j) * (HD + 2));
+#pragma unroll
+            for (int j = 0; j < U; ++j) {
+                const float l = lw[i + j];
+                if (l == 0.0f) continue;
+                const float f = fw[i + j];
+                L += l * f;
+                acc += vv[j] * f;
+            }
+        }
+        for (; i < n; ++i) {
+            const float l = lw[i];
+            if (l == 0.0f) continue;
+            const float f = fw[i];
+            L += l * f;
+            acc += pd[(size_t) i * (HD + 2)] * f;
+        }
+    }
+    const size_t o = ((size_t) t * NH_C + h) * HD + threadIdx.x;
+    float y = acc / L;
+    if (rot) y = fwht128(y, sh);
+    out[o] = y * sigm(gate[o]);
+}
+
 // ------------------------------------------------------------------------------------------------ MoE
 // router: p = sigmoid(logit), the top TOPK by p + bias (ties: the lower index), weights p / sum * scale. One block of NE threads a row
 __global__ void k_route(const float* logits, const float* bias, float wscale, int* topi, float* topw) {
@@ -719,9 +875,10 @@ __device__ __forceinline__ void seg_store(const Segs& S, int r, float v) {
     while (i + 1 < S.n && r >= S.r0[i + 1]) ++i;
     S.dst[i][r - S.r0[i]] = v;
 }
-__global__ void __launch_bounds__(256) k_gemv8_t1(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
+template <int WPB = 8>   // p49: WPB warps a block (4 rows each); S is the launcher's, from 32-row blocks
+__global__ void __launch_bounds__(32 * WPB) k_gemv8_t1(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
                                                    const float* __restrict__ x, Segs segs, int S) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, rb = blockIdx.x * G1_BR, r0 = rb + warp * G1_R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, rb = blockIdx.x * (WPB * G1_R), r0 = rb + warp * G1_R;
     const int nch = (cols + 511) / 512, s = blockIdx.y, ch0 = s * nch / S, ch1 = (s + 1) * nch / S;
     float acc[G1_R] = {};
     for (int ch = ch0; ch < ch1; ++ch) {
@@ -758,7 +915,7 @@ __global__ void __launch_bounds__(256) k_gemv8_t1(const int8_t* __restrict__ q, 
     __syncthreads();
     if (!last) return;
     __threadfence();
-    if (threadIdx.x < G1_BR && rb + (int) threadIdx.x < rows) {
+    if (threadIdx.x < WPB * G1_R && rb + (int) threadIdx.x < rows) {
         const int r = rb + threadIdx.x;
         float v = 0;
         for (int k = 0; k < S; ++k) v += ((volatile float*) g_part)[(size_t) k * rows + r];
@@ -767,6 +924,51 @@ __global__ void __launch_bounds__(256) k_gemv8_t1(const int8_t* __restrict__ q, 
     if (threadIdx.x == 0) g_g1_cnt[blockIdx.x] = 0;
 }
 
+// p53: k_gemv8_t1's sums with RPW rows a warp and all S column parts of a row in that warp (INK2_G1W): part s's chunks as in
+// k_gemv8_t1 (lane l the 16 columns ch * 512 + 16 l, the same expression, acc += sc * v), warp_sum per part, the parts added in
+// order from 0 (k_gemv8_t1's last block); S = 1 stores the warp's sum as it is. 8 warps a block
+template <int RPW>
+__global__ void __launch_bounds__(256) k_gemv8_t1w(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
+                                                    const float* __restrict__ x, Segs segs, int S) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r0 = (blockIdx.x * 8 + warp) * RPW;
+    if (r0 >= rows) return;
+    const int nch = (cols + 511) / 512;
+    float tot[RPW];
+#pragma unroll
+    for (int a = 0; a < RPW; ++a) tot[a] = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        const int ch0 = s * nch / S, ch1 = (s + 1) * nch / S;
+        float acc[RPW] = {};
+        for (int ch = ch0; ch < ch1; ++ch) {
+            const int c = ch * 512 + lane * 16;
+            if (c >= cols) continue;
+            const float4 x0 = __ldg((const float4*) (x + c)), x1 = __ldg((const float4*) (x + c + 4)), x2 = __ldg((const float4*) (x + c + 8)),
+                         x3 = __ldg((const float4*) (x + c + 12));
+#pragma unroll
+            for (int a = 0; a < RPW; ++a) {
+                const int r = r0 + a;
+                if (r >= rows) break;
+                const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                const int8_t* w = (const int8_t*) &w4;
+                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                acc[a] += sc * v;
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < RPW; ++a) {
+            const float pv = warp_sum(acc[a]);
+            if (S == 1) tot[a] = pv;
+            else tot[a] += pv;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int a = 0; a < RPW; ++a)
+            if (r0 + a < rows) seg_store(segs, r0 + a, tot[a]);
+    }
+}
 // F32 matrices with few rows and many columns (loop controllers' down 64 x 4608, router 128 x 2304): a block per row
 __global__ void __launch_bounds__(256) k_gemv32_rows(const float* __restrict__ W, int cols, const float* x, int ldx, float* y, int ldy, int T) {
     __shared__ float red[32];
@@ -874,6 +1076,74 @@ __global__ void __launch_bounds__(768) k_mix2(States S, const float* q, int nq, 
 }
 
 
+// p51: k_mix2 in two launches for few rows (INK2_MIX3=1, T <= MAXT); the same sums in the same order (see popravki/p51)
+__device__ float g_mix_part[MAXT * 24 * (MAXB + 2) * 5];
+__global__ void __launch_bounds__(32) k_mix3a(States S, const float* q, int nq) {   // block (w, t): k_mix2's warp w of row t
+    constexpr int NS = MAXB + 2, NR = NS * 5;
+    const int t = blockIdx.y, warp = blockIdx.x, lane = threadIdx.x, tid = warp * 32 + lane;
+    float acc[NR];
+#pragma unroll
+    for (int i = 0; i < NR; ++i) acc[i] = 0;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = tid + 768 * k;
+        float qv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) qv[j] = j < nq ? q[(size_t) j * N + i] : 0.0f;
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            if (s < S.n) {
+                const float v = S.p[s][(size_t) t * N + i];
+                acc[s * 5] += v * v;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[s * 5 + 1 + j] += v * qv[j];
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < NR; ++i) {
+        const float v = warp_sum(acc[i]);
+        if (lane == 0) g_mix_part[((size_t) t * 24 + warp) * NR + i] = v;
+    }
+}
+__global__ void __launch_bounds__(256) k_mix3b(States S, int nq, float* out, int T) {   // block (b, t): outputs b * 256 .. of row t
+    constexpr int NS = MAXB + 2, NR = NS * 5;
+    __shared__ float red[NR];
+    __shared__ float inv[NS], w[4][NS];
+    const int t = blockIdx.y;
+    if (threadIdx.x < NR) {
+        float v = 0;
+        for (int k = 0; k < 24; ++k) v += g_mix_part[((size_t) t * 24 + k) * NR + threadIdx.x];
+        red[threadIdx.x] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < nq) {
+        const int j = threadIdx.x;
+        float mx = -INFINITY;
+        for (int s = 0; s < S.n; ++s) {
+            const float iv = 1.0f / sqrtf(red[s * 5] / N + 1e-6f);
+            if (j == 0) inv[s] = iv;
+            w[j][s] = red[s * 5 + 1 + j] * iv / sqrtf((float) N);
+            mx = fmaxf(mx, w[j][s]);
+        }
+        float l = 0;
+        for (int s = 0; s < S.n; ++s) { w[j][s] = expf(w[j][s] - mx); l += w[j][s]; }
+        for (int s = 0; s < S.n; ++s) w[j][s] /= l;
+    }
+    __syncthreads();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    float xv[NS];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) xv[s] = s < S.n ? S.p[s][(size_t) t * N + i] : 0.0f;
+    for (int j = 0; j < nq; ++j) {
+        float v = 0;
+#pragma unroll
+        for (int s = 0; s < NS; ++s)
+            if (s < S.n) v += w[j][s] * (xv[s] * inv[s]);
+        out[((size_t) j * T + t) * N + i] = v;
+    }
+}
+
 // p4b: NVFP4 expert rows at writing by contiguous tiles: a warp takes R consecutive rows of NBLK blocks (R * NBLK = 288 = 9 * 32
 // blocks, one contiguous run of bytes); lane l decodes whole 36-byte blocks l, l + 32, ... (9 independent 32-bit loads each), the
 // blocks' sums go to shared memory and each row adds its NBLK sums in order. gate_up: NBLK 36, R 8; down: NBLK 9, R 32
@@ -968,6 +1238,8 @@ struct ECache {
     size_t scr_bytes = 0;
     int* scr_list = nullptr;              // p34: [MAXT * TOPK] this layer's experts the tables point at the scratch for, nscr of them
     int* nscr = nullptr;
+    uint8_t* const* sp = nullptr;         // p63: [S] the slots' addresses (the cache's block, then pieces of the reading path's buffers)
+    int S0 = 0;                           // p63: slots from S0 on lie in the reading path's buffers (emptied before a prompt is read)
 };
 __global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned* stamp, const uint8_t** gt, const uint8_t** dt) {
     if (threadIdx.x || blockIdx.x) return;
@@ -1027,8 +1299,8 @@ __global__ void k_cache_assign(ECache c, const int* topi, int nj, const unsigned
         c.exp_of[v] = e;
         c.slot_of[e] = v;
         c.used[v] = st;
-        gt[e] = c.mem + (size_t) v * c.eb;
-        dt[e] = c.mem + (size_t) v * c.eb + c.gb;
+        gt[e] = c.sp[v];   // p63
+        dt[e] = c.sp[v] + c.gb;
         c.fill[2 * nf] = e;
         c.fill[2 * nf + 1] = v;
         ++nf;
@@ -1041,9 +1313,21 @@ __global__ void __launch_bounds__(256) k_cache_fill(ECache c) {   // block (x, j
     if (j >= *c.nfill) return;
     const uint4* src = (const uint4*) c.hb[c.fill[2 * j]];
     const int d = c.fill[2 * j + 1];
-    uint4* dst = (uint4*) (d >= 0 ? c.mem + (size_t) d * c.eb : c.scr + (size_t) (-1 - d) * 16);
+    uint4* dst = (uint4*) (d >= 0 ? c.sp[d] : c.scr + (size_t) (-1 - d) * 16);   // p63
     const size_t n16 = c.eb / 16;
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x * blockDim.x) dst[i] = src[i];
+}
+// p63: the slots in the reading path's buffers emptied (their experts' tables back to the RAM bases) before a prompt is read
+__global__ void k_cache_drop(ECache c, const uint8_t** gt, const uint8_t** dt) {
+    for (int s = c.S0 + (int) threadIdx.x; s < c.S; s += blockDim.x) {
+        const int e = c.exp_of[s];
+        if (e < 0) continue;
+        c.slot_of[e] = -1;
+        gt[e] = c.hb[e];
+        dt[e] = c.hb[e] + c.gb;
+        c.exp_of[s] = -1;
+        c.used[s] = 0;
+    }
 }
 
 // planar NVFP4 rows (p4d): a row of NBLK blocks stored as all 32-byte code runs, then all 4-byte scale words (the same 36 bytes a
@@ -1061,12 +1345,12 @@ static void fp4_to_planar(const uint8_t* src, uint8_t* dst, size_t rows, int nbl
     }
 }
 // k_fp4_rows6: k_fp4_rows3's tiles (R rows a warp, lane l the blocks l, l + 32, ... of the tile) on planar rows
-template <int NBLK, int R>
-__global__ void __launch_bounds__(128) k_fp4_rows6(const uint8_t* __restrict__ W, size_t estride, int rows, const float* x, int ldx,
+template <int NBLK, int R, int WPB = 4>   // p49: WPB warps a block
+__global__ void __launch_bounds__(32 * WPB) k_fp4_rows6(const uint8_t* __restrict__ W, size_t estride, int rows, const float* x, int ldx,
                                                    int xbyjob, const float* escale, const EJob* jobs, float* y, int ldy, const int* perm = nullptr,
                                                    const uint8_t* const* ET = nullptr) {   // p30: expert bases
     static_assert(NBLK * R == 288, "a warp's tile is 9 blocks a lane");
-    constexpr int COLS = NBLK * 64, WPB = 4;
+    constexpr int COLS = NBLK * 64;
     __shared__ float xs[NBLK * 65];
     __shared__ float part[WPB][288];
     __shared__ float tab[16], sct[256];
@@ -1368,12 +1652,13 @@ __global__ void k_route_jobs(const float* logits, const float* bias, float wscal
 constexpr int KC2 = 64, GQ = NH / NKV;
 template <int KCB, bool Q8>
 __global__ void __launch_bounds__(128) k_attn_dec(const float* q, const float* R, const float* B, const float* sink, const __half* kc,
-                                                  const __half* vc, const int* pos, int window, float* part, int nparts, KV8 q8, int poff) {
+                                                  const __half* vc, const int* pos, int window, float* part, int nparts, KV8 q8, int poff,
+                                                  int nt = 1) {   // p38: nt rows of a window side by side in grid x
     __shared__ float qs[GQ][HD];
     __shared__ float rs[GQ][NREL];
     __shared__ float sc[GQ][KCB];
     __shared__ float red[GQ][4];
-    const int g = blockIdx.y, p = blockIdx.x + poff, tid = threadIdx.x, t = blockIdx.z;   // p5a: token t of a window (grid z); p18: parts from poff
+    const int g = blockIdx.y, p = (int) blockIdx.x / nt + poff, tid = threadIdx.x, t = (int) blockIdx.x % nt + (int) blockIdx.z;   // p38   // p5a: token t of a window (grid z); p18: parts from poff
     const int P = pos[t];
     q += (size_t) t * QC;
     R += (size_t) t * NH_C * NREL;
@@ -1488,6 +1773,142 @@ __global__ void __launch_bounds__(128) k_attn_dec(const float* q, const float* R
     }
 }
 
+
+// p61: a full layer's attention for up to TT rows of a draft window in one block (INK2_ATT_W): the K and V rows read once
+template <int KCB, bool Q8, int TT>
+__global__ void __launch_bounds__(128) k_attn_decw(const float* q, const float* R, const float* B, const float* sink, const __half* kc,
+                                                   const __half* vc, const int* pos, float* part, int nparts, KV8 q8, int poff, int T) {
+    constexpr int QP = 17;   // a lane's 16 query values, padded: 8 lanes read 8 banks apart
+    __shared__ float qs[TT][GQ][8 * QP];
+    __shared__ float rs[TT][GQ][NREL];
+    __shared__ float sc[TT][GQ][KCB];
+    __shared__ float red[TT][GQ][2];
+    const int g = blockIdx.y, p = (int) blockIdx.x + poff, tid = threadIdx.x, t0 = (int) blockIdx.z * TT;
+    const int nt = min(TT, T - t0);
+    const int j0 = p * KCB;
+    int nr[TT];   // keys of this part a row
+    int nmax = 0;
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        nr[t] = t < nt ? max(0, min(pos[t0 + t] + 1, j0 + KCB) - j0) : 0;
+        nmax = max(nmax, nr[t]);
+    }
+    for (int t = 0; t < nt; ++t)
+        for (int hh = 0; hh < GQ; ++hh) qs[t][hh][(tid >> 4) * QP + (tid & 15)] = q[(size_t) (t0 + t) * QC + (g * GQ + hh) * HD + tid];
+    for (int i = tid; i < nt * GQ * NREL; i += 128) {
+        const int t = i / (GQ * NREL), r = i % (GQ * NREL);
+        rs[t][r / NREL][r % NREL] = R[(size_t) (t0 + t) * NH_C * NREL + (g * GQ + r / NREL) * NREL + r % NREL];
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31, sub = lane >> 3, l8 = lane & 7;
+    const float scale = 1.0f / sqrtf((float) HD);
+    for (int base = warp * 4; base < nmax; base += 16) {
+        const int jj = base + sub;
+        const bool ok = jj < nmax;
+        const int j = j0 + (ok ? jj : 0);
+        const size_t row = (size_t) j;
+        float kf[16], ksc = 1.0f;
+        if (Q8 && q8.k && row >= (size_t) q8.f0) {
+            uint4 a = make_uint4(0, 0, 0, 0);
+            if (ok) {
+                const size_t r8 = row - q8.f0;
+                a = __ldg((const uint4*) (q8.k + r8 * KVC + g * HD + l8 * 16));
+                ksc = __half2float(q8.ks[r8 * KQN + (g * HD + l8 * 16) / KQG]);
+            }
+            const int8_t* b8 = (const int8_t*) &a;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) kf[i] = (float) b8[i];
+        } else {
+            const uint4* kr = (const uint4*) (kc + row * KVC + g * HD + l8 * 16);
+            uint4 a = make_uint4(0, 0, 0, 0), b = make_uint4(0, 0, 0, 0);
+            if (ok) {
+                a = __ldg(kr);
+                b = __ldg(kr + 1);
+            }
+            const __half2* h2a = (const __half2*) &a;
+            const __half2* h2b = (const __half2*) &b;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 fa = __half22float2(h2a[i]), fb = __half22float2(h2b[i]);
+                kf[2 * i] = fa.x; kf[2 * i + 1] = fa.y; kf[8 + 2 * i] = fb.x; kf[8 + 2 * i + 1] = fb.y;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= nt) break;
+            float d[GQ];
+#pragma unroll
+            for (int hh = 0; hh < GQ; ++hh) {
+                const float* qv = &qs[t][hh][l8 * QP];
+                float s = 0;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) s += kf[i] * qv[i];
+                if (Q8) s *= ksc;
+                s += __shfl_xor_sync(0xffffffffu, s, 1);
+                s += __shfl_xor_sync(0xffffffffu, s, 2);
+                s += __shfl_xor_sync(0xffffffffu, s, 4);
+                d[hh] = s;
+            }
+            if (jj < nr[t] && l8 < GQ) {   // lane l8 = hh adds head hh's bias, as k_attn_dec
+                const int hh = l8, dist = pos[t0 + t] - j;
+                float bias = 0.0f;
+                if (dist < EXT) {
+                    const float* bb = B + (size_t) dist * NREL;
+#pragma unroll
+                    for (int r = 0; r < NREL; ++r) bias += rs[t][hh][r] * bb[r];
+                }
+                const float dd = hh == 0 ? d[0] : (hh == 1 ? d[1] : d[2]);
+                sc[t][hh][jj] = dd * scale + (bias - sink[(t0 + t) * NH_C + g * GQ + hh]);
+            }
+        }
+    }
+    __syncthreads();
+    for (int pp = warp; pp < nt * GQ; pp += 4) {   // each (row, head)'s max and sum by one warp, as k_attn_dec's warp hh
+        const int t = pp / GQ, hh = pp % GQ;
+        int n = 0;
+#pragma unroll
+        for (int u = 0; u < TT; ++u) if (u == t) n = nr[u];
+        float m = -INFINITY;
+        for (int j = lane; j < n; j += 32) m = fmaxf(m, sc[t][hh][j]);
+        m = warp_max(m);
+        float l = 0;
+        for (int j = lane; j < n; j += 32) {
+            const float e = expf(sc[t][hh][j] - m);
+            sc[t][hh][j] = e;
+            l += e;
+        }
+        l = warp_sum(l);
+        if (lane == 0) { red[t][hh][0] = m; red[t][hh][1] = l; }
+    }
+    __syncthreads();
+    float acc[TT][GQ] = {};
+    for (int jj = 0; jj < nmax; ++jj) {
+        const int j = j0 + jj;
+        const size_t row = (size_t) j;
+        const float vv = Q8 ? kv_get(q8, false, vc, row, g * HD + tid) : __half2float(vc[row * KVC + g * HD + tid]);
+#pragma unroll
+        for (int t = 0; t < TT; ++t)
+            if (jj < nr[t])
+#pragma unroll
+                for (int hh = 0; hh < GQ; ++hh) acc[t][hh] += sc[t][hh][jj] * vv;
+    }
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        if (t >= nt) break;
+        float* pt = part + (size_t) (t0 + t) * NH_C * nparts * (HD + 2);
+#pragma unroll
+        for (int hh = 0; hh < GQ; ++hh) {
+            float* o = pt + ((size_t) (g * GQ + hh) * nparts + p) * (HD + 2);
+            if (nr[t] == 0) {   // nothing of this part for the row: k_attn_dec's empty result
+                if (tid == 0) { o[0] = -INFINITY; o[1] = 0.0f; }
+                o[2 + tid] = 0.0f;
+            } else {
+                if (tid == 0) { o[0] = red[t][hh][0]; o[1] = red[t][hh][1]; }
+                o[2 + tid] = acc[t][hh];
+            }
+        }
+    }
+}
 
 // p5a: draft windows. The convolutions' states of all slots in one buffer (per slot: K, V 3 x KVC, attention and FFN outputs 3 x N);
 // after a window of T tokens of which keep were valid, the state = rows keep .. keep + 2 of [the state before (3 rows), the window's
@@ -1761,6 +2182,65 @@ __global__ void k_post_state(const float* k, const float* v, float* sk, float* s
     for (int r = 0; r < 3; ++r) st[(size_t) r * KVC + c] = nv[r];
 }
 
+// p52: k_xchg_conv with the exchange as single 8-byte words (value bits | sequence << 32) in page-locked RAM (INK2_XLL=1): the
+// other card's word is polled until its sequence is this exchange's; no fence, no flag. The rest is k_xchg_conv's code
+__global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const float* ey, const float* topw, unsigned long long* out_ll,
+                                                       const unsigned long long* in_ll, const unsigned* tok, unsigned idx, int card,
+                                                       float* st, const float* w, float k, float* cur, float* bpush) {
+    const unsigned seq = *tok * 128u + idx + 1u;
+    const unsigned long long tag = (unsigned long long) seq << 32;
+    float own[3], oth[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + 1024 * j;
+        own[j] = 0.0f;
+        if (i < N) {
+            float v;
+            if (ey) {
+                v = 0.0f;
+                for (int kk = 0; kk < TOPK; ++kk) v += ey[(size_t) kk * N + i] * topw[kk];
+            } else {
+                v = y[i];
+            }
+            own[j] = v;
+            ((volatile unsigned long long*) out_ll)[i] = tag | __float_as_uint(v);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + 1024 * j;
+        oth[j] = 0.0f;
+        if (i < N) {
+            unsigned long long wv;
+            do {
+                wv = ((const volatile unsigned long long*) in_ll)[i];
+            } while ((unsigned) (wv >> 32) != seq);
+            oth[j] = __uint_as_float((unsigned) wv);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + 1024 * j;
+        if (i >= N) continue;
+        const float a = card == 0 ? own[j] + oth[j] : oth[j] + own[j];
+        const float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
+        float o = 0.0f;
+        o += s0 * w[i * 4 + 0];
+        o += s1 * w[i * 4 + 1];
+        o += s2 * w[i * 4 + 2];
+        o += a * w[i * 4 + 3];
+        const float r = (a + o) * k;
+        st[i] = s1;
+        st[N + i] = s2;
+        st[2 * N + i] = a;
+        if (bpush) {
+            bpush[i] = cur[i];
+            cur[i] = r;
+        } else {
+            cur[i] = cur[i] + r;
+        }
+    }
+}
 // k_xchg_conv for T rows: the exchange of T x N, then per channel the convolution over the T rows in order (state in registers), the
 // residual (or the push) of each row; the exchanged rows go to hist (draft rollback) when given
 __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float* ey, const float* topw, float* out, volatile unsigned* flag,
